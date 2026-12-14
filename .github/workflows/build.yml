@@ -8,9 +8,10 @@
 #                           Linux, and on macOS arm64 only in a manual run with the macos input (see the job).
 #                           PLAN.md decision 4: these platforms come later (M4)
 #   mod                     required   mod jar with both natives; through Gradle on Linux: :common:nativeProbe,
-#                                      Tier 1 (bridgeProbe), Tier 2 (machineSpecs), headless CC:T smoke and suite
-#   headless-windows-x86_64 required   the same Gradle tasks on Windows: nativeProbe, bridgeProbe, machineSpecs
-#                                      (M1.md decision D13)
+#                                      Tier 1 (bridgeProbe), Tier 2 (machineSpecs), the lock stress test
+#                                      (lockStress, 60 s), headless CC:T smoke and suite
+#   headless-windows-x86_64 required   the same Gradle tasks on Windows: nativeProbe, bridgeProbe, machineSpecs,
+#                                      lockStress (M1.md decision D13, S6a.md D44)
 #
 # Every Gradle task of :common that starts a JVM goes through the JNI scan (jniScan in common/build.gradle): the task
 # fails on a line of -Xcheck:jni output, and its log is in common/build/headless/logs/<task>.log.
@@ -459,10 +460,11 @@ jobs:
         run: ./gradlew :common:nativeProbe
 
       # S1 (M1.md section 3.15) on Ubuntu 24.04, through Gradle: Tier 1 under -Xcheck:jni -Xmx256m, and Tier 2,
-      # LuaJITMachine against the CC:T machine contract, differential against Cobalt (report machineSpecs.tsv).
-      - name: Tier 1 and Tier 2, linux-x86_64 (./gradlew :common:bridgeProbe :common:machineSpecs)
+      # LuaJITMachine against the CC:T machine contract, differential against Cobalt (report machineSpecs.tsv). Then
+      # S6a's lock stress test, 60 s (S6a.md section 6.5, D44).
+      - name: Tier 1, Tier 2 and lock stress, linux-x86_64 (./gradlew)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: ./gradlew --continue :common:bridgeProbe :common:machineSpecs
+        run: ./gradlew --continue :common:bridgeProbe :common:machineSpecs :common:lockStress
 
       # Cobalt baseline (G0): 1407 tests, 1390 pass, 12 pending, and the 5 HTTP tests listed in
       # common/src/test/resources/headless/expected-failures-cobalt.txt error because HTTP is off.
@@ -488,8 +490,8 @@ jobs:
 
   # D13 (M1.md section 3.14): the Gradle side of S1 on Windows. The natives job already runs NativeProbe and
   # BridgeProbe there with plain java; this runs them through Gradle as a Windows user would (gradlew.bat in pwsh),
-  # and adds Tier 2, which needs CC:T and Cobalt from Gradle. It needs only the Windows library, so it does not wait
-  # for the Linux job or the mod job.
+  # and adds Tier 2, which needs CC:T and Cobalt from Gradle, and S6a's lock stress test (S6a.md D44). It needs only
+  # the Windows library, so it does not wait for the Linux job or the mod job.
   headless-windows-x86_64:
     needs: natives-windows-x86_64
     runs-on: windows-2025
@@ -523,10 +525,12 @@ jobs:
           name: natives-windows-x86_64
           path: natives/build/out
 
-      # --continue: one push reports all three tasks. Each fails on a non-zero exit or a line of -Xcheck:jni output.
+      # --continue: one push reports all four tasks. Each fails on a non-zero exit or a line of -Xcheck:jni output.
       # --no-daemon (see setup-gradle above): the one Gradle run of this job ends with its build, locks released.
-      - name: Native self-test, Tier 1 and Tier 2, windows-x86_64 (gradlew.bat)
-        run: ./gradlew.bat --no-daemon --continue :common:nativeProbe :common:bridgeProbe :common:machineSpecs
+      - name: Native self-test, Tier 1, Tier 2 and lock stress, windows-x86_64 (gradlew.bat)
+        run: >-
+          ./gradlew.bat --no-daemon --continue :common:nativeProbe :common:bridgeProbe :common:machineSpecs
+          :common:lockStress
 
       - name: Upload test reports
         if: ${{ !cancelled() }}

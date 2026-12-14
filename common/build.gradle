@@ -291,13 +291,15 @@ tasks.register('nativeProbe', JavaExec) {
     jniScan(it)
 }
 
-// ---- Tier 1 and Tier 2 of S1 (docs/port-1.21.1/M1.md section 3.15) ----------------------------------------------
+// ---- Tier 1 and Tier 2 of S1 (docs/port-1.21.1/M1.md section 3.15), and S6a's lock stress test (section 6.5) ----
 //   ./gradlew :common:bridgeProbe     BridgeProbe (Tier 1): the natives Java package against the native library,
 //                                     under -Xcheck:jni -Xmx256m, with a fake host. -PcheckJni=false drops
 //                                     -Xcheck:jni, only to measure the time per host call (D1).
 //   ./gradlew :common:machineSpecs    MachineSpecs (Tier 2): LuaJITMachine against the CC:T machine contract,
 //                                     differential against Cobalt; report in build/headless/machineSpecs.tsv.
-// Both need the native library: bash natives/build-natives.sh <platform-id>. Both are scanned (jniScan).
+//   ./gradlew :common:lockStress      LockStress (S6a.md section 6.5): LuaJITMachine's listener, handleEvent and
+//                                     close() raced on one timeout for -PstressSeconds=<n> (default 60).
+// All three need the native library: bash natives/build-natives.sh <platform-id>. All three are scanned (jniScan).
 tasks.register('bridgeProbe', JavaExec) {
     group = 'verification'
     description = 'Tier 1: runs BridgeProbe against the native library under -Xcheck:jni (-PcheckJni=false: ' +
@@ -331,6 +333,19 @@ tasks.register('machineSpecs', JavaExec) {
     timeout = java.time.Duration.ofMinutes(5)
     def report = headlessDir.get().file('machineSpecs.tsv').asFile
     args('--report', report.absolutePath)
+}
+
+tasks.register('lockStress', JavaExec) {
+    configureHeadless(it)
+    description = 'S6a lock stress test: races LuaJITMachine\'s listener, handleEvent and close() for ' +
+        '-PstressSeconds (default 60).'
+    mainClass = 'io.github.mindbound.cclj.headless.LockStress'
+    def seconds = providers.gradleProperty('stressSeconds').getOrElse('60')
+    timeout = java.time.Duration.ofSeconds(seconds.toLong() + 120)
+    args('--seconds', seconds)
+    // Tens of thousands of machines a minute end with an uncaught soft abort, which LuaJITMachine logs as a WARN
+    // with its traceback; the counts come from the handleEvent results instead.
+    systemProperty('org.slf4j.simpleLogger.log.io.github.mindbound.cclj.computer.LuaJITMachine', 'error')
 }
 
 tasks.register('fairnessProbe', JavaExec) {

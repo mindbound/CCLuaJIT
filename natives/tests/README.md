@@ -207,11 +207,12 @@ The Gradle tasks of `:common` run the same programs with the classes Gradle buil
 ./gradlew :common:bridgeProbe                     # Tier 1, -Xcheck:jni -Xmx256m
 ./gradlew :common:bridgeProbe -PcheckJni=false    # the same without -Xcheck:jni, for the ns per call of G1
 ./gradlew :common:machineSpecs                    # Tier 2: LuaJITMachine, differential against Cobalt
+./gradlew :common:lockStress                      # the S6a lock stress test, 60 s (-PstressSeconds=<n>)
 ```
 
 `MachineSpecs` (Tier 2, `common/src/test/java/io/github/mindbound/cclj/headless/MachineSpecs.java`) runs `LuaJITMachine` against the CC:T machine contract (M1.md §3.15): 30 scenarios through a machine environment built by hand (23 of them also on Cobalt, which the results are compared with; 7 test what only LuaJIT does), and three through a real `Computer`. It prints one line per scenario (`ok` or `FAIL`), both machines' results, and a note for each allowed difference from Cobalt; the report goes to `common/build/headless/machineSpecs.tsv`.
 
-Every JavaExec task of `:common` (`nativeProbe`, `bridgeProbe`, `machineSpecs`, `headlessSmoke`, `headlessSuite` and `fairnessProbe`) runs through the `jniScan` wrapper of `common/build.gradle`: stdout and stderr also go, whole lines at a time, to `common/build/headless/logs/<task>.log`, and the task fails when that log holds a line with a pattern of `jni-warnings.txt` (it prints the number and the first 100) or when the JVM exits non-zero.
+Every JavaExec task of `:common` (`nativeProbe`, `bridgeProbe`, `machineSpecs`, `lockStress`, `headlessSmoke`, `headlessSuite` and `fairnessProbe`) runs through the `jniScan` wrapper of `common/build.gradle`: stdout and stderr also go, whole lines at a time, to `common/build/headless/logs/<task>.log`, and the task fails when that log holds a line with a pattern of `jni-warnings.txt` (it prints the number and the first 100) or when the JVM exits non-zero.
 
 ## What CI runs
 
@@ -233,7 +234,7 @@ Two more jobs run the Gradle tasks of "Through Gradle" with the library from the
 
 | Job | Runs | Reports |
 |---|---|---|
-| `mod` (ubuntu-24.04, after both natives jobs) | `./gradlew build`; then `:common:nativeProbe`; `--continue :common:bridgeProbe :common:machineSpecs`; `--continue :common:headlessSmoke :common:headlessSuite` (Cobalt) | `reports-mod`: `suite.tsv`, `machineSpecs.tsv`, `common/build/headless/logs/`, `hs_err_pid*.log` |
-| `headless-windows-x86_64` (windows-2025, after the Windows natives job) | `./gradlew.bat --no-daemon --continue :common:nativeProbe :common:bridgeProbe :common:machineSpecs` in pwsh (`--no-daemon`: on Windows a running daemon would hold the Gradle cache's lock files when setup-gradle saves the cache) | `reports-headless-windows-x86_64`: `machineSpecs.tsv`, `common/build/headless/logs/`, `hs_err_pid*.log` |
+| `mod` (ubuntu-24.04, after both natives jobs) | `./gradlew build`; then `:common:nativeProbe`; `--continue :common:bridgeProbe :common:machineSpecs :common:lockStress`; `--continue :common:headlessSmoke :common:headlessSuite` (Cobalt) | `reports-mod`: `suite.tsv`, `machineSpecs.tsv`, `common/build/headless/logs/`, `hs_err_pid*.log` |
+| `headless-windows-x86_64` (windows-2025, after the Windows natives job) | `./gradlew.bat --no-daemon --continue :common:nativeProbe :common:bridgeProbe :common:machineSpecs :common:lockStress` in pwsh (`--no-daemon`: on Windows a running daemon would hold the Gradle cache's lock files when setup-gradle saves the cache) | `reports-headless-windows-x86_64`: `machineSpecs.tsv`, `common/build/headless/logs/`, `hs_err_pid*.log` |
 
 In every job that uses `actions/setup-java`, a step removes its problem matcher `java` (`::remove-matcher owner=java::`). That matcher turns each `Exception in thread ...` line into an error annotation, and Tier 1 prints such lines on purpose, for its fake host failures; a green run would show red annotations. setup-java's `javac` matcher stays.

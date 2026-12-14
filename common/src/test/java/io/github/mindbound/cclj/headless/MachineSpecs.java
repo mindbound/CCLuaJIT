@@ -1783,15 +1783,19 @@ public final class MachineSpecs {
 
     /** Arms the watchdog: after {@code seconds}, print every thread's stack and halt the JVM with exit code 2. */
     static ScheduledFuture<?> watchdog(String what, long seconds) {
-        return WATCHDOG.schedule(() -> {
-            System.out.println("machineSpecs: " + what + " did not finish in " + seconds + " s; halting");
-            for (Map.Entry<Thread, StackTraceElement[]> e : Thread.getAllStackTraces().entrySet()) {
-                System.out.println("  thread " + e.getKey().getName() + " (" + e.getKey().getState() + ")");
-                for (StackTraceElement f : e.getValue()) System.out.println("      at " + f);
-            }
-            System.out.flush();
-            Runtime.getRuntime().halt(2);
-        }, seconds, TimeUnit.SECONDS);
+        return WATCHDOG.schedule(() -> haltWithStacks("machineSpecs: " + what + " did not finish in " + seconds
+            + " s; halting"), seconds, TimeUnit.SECONDS);
+    }
+
+    /** Prints {@code line} and every thread's stack, then halts the JVM with exit code 2 (also for LockStress). */
+    static void haltWithStacks(String line) {
+        System.out.println(line);
+        for (Map.Entry<Thread, StackTraceElement[]> e : Thread.getAllStackTraces().entrySet()) {
+            System.out.println("  thread " + e.getKey().getName() + " (" + e.getKey().getState() + ")");
+            for (StackTraceElement f : e.getValue()) System.out.println("      at " + f);
+        }
+        System.out.flush();
+        Runtime.getRuntime().halt(2);
     }
 
     // ---- Option B: through Computer ---------------------------------------------------------------------------------
