@@ -9,13 +9,17 @@ import java.util.concurrent.atomic.AtomicInteger;
  * JDK-only, like the whole {@code natives} package. The library must have been loaded by
  * {@link NativeLibrary#ensureLoaded} first.
  * <p>
- * Lifecycle. The monitor {@code lock} guards {@code handle}, {@code running} and {@code closed} (the constructor
- * writes {@code handle} under it too), and is never held across a native call, an upcall or a call into CC:T:
+ * Lifecycle. The monitor {@code lock} guards {@code handle}, {@code running}, {@code closed}, {@code requested} and
+ * {@code requestedAt} (the constructor writes {@code handle} under it too), and is never held across a native call,
+ * an upcall or a call into CC:T, with one exception: {@code nInterrupt}, which makes two atomic operations and two
+ * stores, and never blocks (L3):
  * <ul>
  *   <li>{@link #resume} sets {@code running} under the lock, then calls the native code without it. One resume at
  *       a time: a second one, also from the host during an upcall, throws {@link IllegalStateException}.</li>
- *   <li>{@link #close} may be called from any thread, any number of times. While a resume runs, it only marks the
- *       machine closed; that resume frees it when it returns (except after {@link #ST_BUSY}, below).</li>
+ *   <li>{@link #close} may be called from any thread, any number of times. While a resume runs, it marks the
+ *       machine closed and interrupts that resume (CLOSE), which ends {@link #ST_ABORTED}, or with the status it
+ *       reached first, and with {@link Outcome#closedWhileRunning()} either way; that resume frees the machine when
+ *       it returns (except after {@link #ST_BUSY}, below).</li>
  *   <li>A resume that ends the machine (any status but {@link #ST_YIELD}) closes and frees it; after
  *       {@link #ST_BUSY} it closes it and leaves the handle unfreed (see below).</li>
  *   <li>A handle is freed at most once, by the thread that set it to 0 under the lock, outside the lock (I6).
@@ -46,8 +50,9 @@ public final class NativeMachine {
      * The result of {@link #resume}.
      *
      * @param status             one of the {@code ST_} codes
-     * @param message            the error message for {@link #ST_ERROR}, {@link #ST_INTERNAL} and {@link #ST_BUSY}
-     *                           (also for {@link #ST_RETURNED}, where it is empty); null for {@link #ST_YIELD}
+     * @param message            the error message for {@link #ST_ERROR}, {@link #ST_ABORTED} ({@code Too long
+     *                           without yielding}, no traceback), {@link #ST_INTERNAL} and {@link #ST_BUSY} (also for
+     *                           {@link #ST_RETURNED}, where it is empty); null for {@link #ST_YIELD}
      * @param closedWhileRunning {@link #close} was called while this resume ran; the machine is closed and freed
      *                           (not freed after {@link #ST_BUSY})
      * @param filter             for {@link #ST_YIELD} only: the event filter the bios yielded, or null for none
@@ -66,10 +71,14 @@ public final class NativeMachine {
     /**
      * Status codes of the native calls (cclj_machine.h). {@link #ST_BUSY}: another call owned the native machine,
      * which only a broken lock allows; nothing was done, the native message was not read (it is the owner's), and
-     * {@link #resume} does not free the handle either.
+     * {@link #resume} does not free the handle either. {@link #ST_ABORTED}: a hard abort ({@link #RQ_HARD}, also one
+     * pending when the resume began), or {@link #close} while running, ended the machine.
      */
     public static final int ST_OK = 0, ST_YIELD = 1, ST_RETURNED = 2, ST_ERROR = 3, ST_INTERNAL = 4, ST_BUSY = 5,
         ST_ABORTED = 6;
+
+    /** Request bits (cclj_machine.h CM_RQ_*): the TimeoutState flags, and close() while running. */
+    public static final int RQ_SOFT = 1, RQ_HARD = 2, RQ_CLOSE = 4;
 
     /** The message of an {@link #ST_BUSY} outcome. */
     static final String BUSY_TEXT = "machine is busy";
@@ -84,6 +93,8 @@ public final class NativeMachine {
     private final Object lock = new Object();
     private long handle;                // guarded by lock; 0 once taken for the free
     private boolean running, closed;    // guarded by lock
+    private int requested;              // guarded by lock: the bits last sent (D41)
+    private long requestedAt;           // guarded by lock: System.nanoTime() when they last changed
 
     private NativeMachine(Host host, long handle) {
         this.host = host;
@@ -206,21 +217,43 @@ public final class NativeMachine {
     }
 
     /**
-     * Closes the machine: frees it now if it is idle, or marks it closed so that the running {@link #resume} frees
-     * it when it returns (or, after {@link #ST_BUSY}, leaves it unfreed as a leak; S6a will also interrupt the Lua
-     * code). Any thread, any number of times.
+     * The timeout request: bits are {@link #RQ_SOFT} and {@link #RQ_HARD} as the TimeoutState shows them now (other
+     * bits are ignored). They replace the previous ones, and 0 clears them; a CLOSE that {@link #close} sent stays.
+     * Any thread; never blocks. The one native call made under the lock (L3): the lock keeps the handle from being
+     * freed under it. Does nothing once the machine is freed.
+     */
+    public void interrupt(int bits) {
+        bits &= RQ_SOFT | RQ_HARD;
+        synchronized (lock) {
+            if (handle == 0) return;
+            note((requested & RQ_CLOSE) | bits);
+            nInterrupt(handle, bits);
+        }
+    }
+
+    /**
+     * Closes the machine: frees it now if it is idle; while a resume runs, marks it closed and interrupts it
+     * (CLOSE), so that it ends {@link #ST_ABORTED}, or with the status it reached first, and with
+     * {@link Outcome#closedWhileRunning()} either way, and frees the machine when it returns (or, after
+     * {@link #ST_BUSY}, leaves it unfreed as a leak). Any thread, any number of times.
      */
     public void close() {
         long toFree = 0;
         synchronized (lock) {
-            if (closed) return;
-            closed = true;
-            if (!running) {
-                toFree = handle;
-                handle = 0;
+            if (!closed) {
+                closed = true;
+                if (!running) {
+                    toFree = handle;
+                    handle = 0;
+                }
+            }
+            // Every close() during a resume: CC:T repeats it each Monitor tick (S6a.md 2.3 item 9).
+            if (running && handle != 0) {
+                note(requested | RQ_CLOSE);
+                nInterrupt(handle, RQ_CLOSE);
             }
         }
-        if (toFree != 0) free(toFree);
+        if (toFree != 0) free(toFree);   // outside the lock, as before
     }
 
     /** @throws IllegalStateException if the machine has been closed */
@@ -234,6 +267,28 @@ public final class NativeMachine {
     public String stateName() {
         synchronized (lock) {
             return closed ? "closed" : running ? "running" : "idle";
+        }
+    }
+
+    /**
+     * For printExecutionState: {@link #stateName}, then the last request, for example {@code running; abort requested
+     * (soft, hard) 1503 ms ago} or {@code idle; no abort requested}. Never calls native code.
+     */
+    public String stateText() {
+        synchronized (lock) {
+            if (requested == 0) return stateName() + "; no abort requested";
+            String bits = ((requested & RQ_SOFT) != 0 ? ", soft" : "") + ((requested & RQ_HARD) != 0 ? ", hard" : "")
+                + ((requested & RQ_CLOSE) != 0 ? ", close" : "");
+            return stateName() + "; abort requested (" + bits.substring(2) + ") "
+                + (System.nanoTime() - requestedAt) / 1_000_000 + " ms ago";
+        }
+    }
+
+    /** Under the lock: records the bits sent, and when they changed. */
+    private void note(int bits) {
+        if (bits != requested) {
+            requested = bits;
+            requestedAt = System.nanoTime();
         }
     }
 
@@ -303,7 +358,9 @@ public final class NativeMachine {
         }
     }
 
-    // natives/src/jni_machine.c. h is the native pointer; Java passes it only while it owns the machine.
+    // natives/src/jni_machine.c. h is the native pointer; Java passes it only while it owns the machine, except
+    // nInterrupt, under the lock: any thread, while the handle is not 0 (I15). NativeLibrary's link call
+    // nInterrupt(0, 0) does nothing.
 
     static native int nAbi();
 
@@ -317,6 +374,5 @@ public final class NativeMachine {
 
     private static native int nFree(long h);
 
-    // The exception to the rule above: any thread, under the lock while the handle is not 0. h == 0 does nothing.
     static native void nInterrupt(long h, int bits);   // package-private: NativeLibrary links it
 }

@@ -33,14 +33,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
- * Tier 1 of S1 (docs/port-1.21.1/M1.md section 3.15) and S2 (docs/port-1.21.1/S2.md section 6.2): the JNI bridge
- * through the production {@link NativeMachine}, {@link NativeLibrary} and {@link Wire}, with a fake host and bioses
- * written here. JDK-only: it is compiled with nothing but the classes of the {@code natives} package and
- * {@link NativeProbe} (F17).
+ * Tier 1 of S1 (docs/port-1.21.1/M1.md section 3.15), S2 (docs/port-1.21.1/S2.md section 6.2) and S6a
+ * (docs/port-1.21.1/S6a.md section 6.2): the JNI bridge through the production {@link NativeMachine},
+ * {@link NativeLibrary} and {@link Wire}, with a fake host and bioses written here. JDK-only: it is compiled with
+ * nothing but the classes of the {@code natives} package and {@link NativeProbe} (F17).
  * <p>
  * Usage: {@code java -Xcheck:jni -Xmx256m -cp <classes><sep>natives/build/out
  * io.github.mindbound.cclj.natives.BridgeProbe <cache-dir>}. Write stdout and stderr to one log
@@ -90,6 +91,17 @@ import java.util.function.Predicate;
  * the filter of each YIELD, NaN numbers, the C bounds pinned to {@link Wire#MAX_EVENT_ARGS} and
  * {@link Wire#MAX_BYTES}, malformed records, an event over 16 MiB after a YIELD with a filter (with the statuses),
  * and 100,000 resumes with an event each.
+ * <p>
+ * S6a adds Tier 1 items 18-27 (S6a.md section 6.2): ABI 4, {@link NativeMachine#ST_ABORTED} == 6 and
+ * {@code nInterrupt} linked at load; a hard and a soft abort of {@code while true do end} from another thread (with
+ * the measured time); a soft request cleared by {@code interrupt(0)} before the resume, and a hard one pending at
+ * entry; {@code close()} while a runaway loop runs; {@code interrupt} after the free; 300 rounds of {@code close()}
+ * racing {@code resume} while two threads call {@code interrupt} with seeded random bits (the count of each ending);
+ * a {@code load} reader that is a host function, stopped by a hard abort and by {@code close()}; and
+ * {@link NativeMachine#stateText}. Item 26: {@code close()} during a resume now interrupts it, so the checks of
+ * items 5 and 6 above (inside an upcall, while the host blocks) expect {@link NativeMachine#ST_ABORTED} with
+ * {@code closedWhileRunning}; racing {@code resume}, a round counts as during it with {@code closedWhileRunning}
+ * and {@link NativeMachine#ST_ABORTED} or {@link NativeMachine#ST_YIELD}.
  */
 public final class BridgeProbe {
     private BridgeProbe() {
@@ -106,6 +118,9 @@ public final class BridgeProbe {
         "bios.lua:3: boom\nstack traceback:\n\t[C]: in function 'error'\n\tbios.lua:3: in main chunk";
     private static final String CORRUPT = "CCLuaJIT: corrupt host reply";
     private static final String JAVA_EXCEPTION = "CCLuaJIT: Java exception in host call";
+    private static final String ABORT_TEXT = "Too long without yielding";      // CM_ABORT_TEXT
+    private static final String SOFT_LINE = "bios.lua:1: " + ABORT_TEXT;       // a soft abort on line 1
+    private static final long PROMPT_MS = 100;     // item 27: the abort, item 23: close(), within this of the call
 
     private static final Consumer<Object> NO_UNKNOWN = o -> {
         throw new AssertionError("BridgeProbe: unexpected value type " + o.getClass().getName());
@@ -182,6 +197,9 @@ public final class BridgeProbe {
         section("close while running", BridgeProbe::testCloseWhileRunning);
         section("threads", BridgeProbe::testThreads);
         section("close racing resume", BridgeProbe::testCloseRace);
+        section("aborts", BridgeProbe::testAborts);
+        section("aborts by close", BridgeProbe::testAbortsByClose);
+        section("abort and close racing resume", BridgeProbe::testAbortRace);
         section("local references", BridgeProbe::testLocalRefs);
         section("ns per call", () -> testNsPerCall(checkJni));
         // Last: they fill the Java heap and throw from the host, which slows the timing above by about 8 % when
@@ -209,7 +227,10 @@ public final class BridgeProbe {
 
     private static void testLibrary() throws Exception {
         int abi = NativeMachine.nAbi();
-        check("ABI", abi == NativeMachine.ABI, "nAbi() = " + abi + ", NativeMachine.ABI = " + NativeMachine.ABI);
+        // No nInterrupt call of our own (I15): ensureLoaded's link call passed, or main would have exited 3.
+        check("ABI: nAbi() == NativeMachine.ABI == 4, ST_ABORTED == 6; ensureLoaded linked nInterrupt",
+            abi == NativeMachine.ABI && abi == 4 && NativeMachine.ST_ABORTED == 6, "nAbi() = " + abi
+            + ", NativeMachine.ABI = " + NativeMachine.ABI + ", ST_ABORTED = " + NativeMachine.ST_ABORTED);
         Path again = NativeLibrary.ensureLoaded(cache.resolve("second-root"));
         check("NativeLibrary: a second ensureLoaded, with another cache root, returns the first path",
             again.equals(lib) && NativeLibrary.isLoaded(), "returned " + again);
@@ -785,7 +806,7 @@ public final class BridgeProbe {
 
     private static void testReentry() throws Exception {
         AtomicReference<NativeMachine> self = new AtomicReference<>();
-        AtomicInteger liveInside = new AtomicInteger(-1);
+        AtomicInteger liveInside = new AtomicInteger(-1), nCalls = new AtomicInteger();
         FakeHost host = new FakeHost("t")
             .fn("reenter", req -> {
                 try {
@@ -800,7 +821,15 @@ public final class BridgeProbe {
                 liveInside.set(NativeMachine.live());
                 return NONE;
             })
-            .fn("n", req -> NONE);
+            .fn("closesoft", req -> {
+                self.get().close();
+                self.get().interrupt(NativeMachine.RQ_SOFT);
+                return NONE;
+            })
+            .fn("n", req -> {
+                nCalls.incrementAndGet();
+                return NONE;
+            });
         int live = NativeMachine.live();
         NativeMachine vm = host.create("t.reenter()");
         self.set(vm);
@@ -811,10 +840,23 @@ public final class BridgeProbe {
         vm = host.create("t.closeme()\nt.n()\ncoroutine.yield()");
         self.set(vm);
         o = vm.resume(null);
-        check("close() inside an upcall: deferred to the end of the resume", o.status() == NativeMachine.ST_YIELD
-            && o.closedWhileRunning() && liveInside.get() == live + 1 && NativeMachine.live() == live
-            && vm.stateName().equals("closed"), "status " + o.status() + ", closedWhileRunning "
-            + o.closedWhileRunning() + ", live inside " + liveInside.get() + ", after " + NativeMachine.live());
+        // Item 26: CLOSE stops the Lua code at the next bytecode, so t.n() never runs.
+        check("close() inside an upcall: the resume ends ABORTED, closedWhileRunning, t.n() not called; the free is "
+            + "deferred to its end", aborted(o) && o.closedWhileRunning()
+            && nCalls.get() == 0 && liveInside.get() == live + 1 && NativeMachine.live() == live
+            && vm.stateName().equals("closed"), show(o) + ", t.n() calls " + nCalls.get() + ", live inside "
+            + liveInside.get() + ", after " + NativeMachine.live());
+
+        // A SOFT after the close() replaces SOFT and HARD only: the CLOSE stays, in C and in stateText.
+        nCalls.set(0);
+        vm = host.create("t.closesoft()\nt.n()\ncoroutine.yield()");
+        self.set(vm);
+        o = vm.resume(null);
+        String text = vm.stateText();
+        check("close(), then interrupt(RQ_SOFT), inside an upcall: ABORTED, closedWhileRunning, t.n() not called; "
+            + "stateText (soft, close)", aborted(o) && o.closedWhileRunning() && nCalls.get() == 0
+            && NativeMachine.live() == live && text.matches("closed; abort requested \\(soft, close\\) \\d+ ms ago"),
+            show(o) + ", t.n() calls " + nCalls.get() + ", live " + NativeMachine.live() + ", " + text);
     }
 
     // ---- 6 and 7. Threads ---------------------------------------------------------------------------------------
@@ -850,11 +892,10 @@ public final class BridgeProbe {
         release.countDown();
         worker.join(TimeUnit.SECONDS.toMillis(WAIT_S));
         NativeMachine.Outcome o = outcome.get();
-        check("close() while running: the resume returns, closedWhileRunning, freed by the worker", !worker.isAlive()
-            && error.get() == null && o != null && o.closedWhileRunning() && o.status() == NativeMachine.ST_YIELD
-            && NativeMachine.live() == live, (o == null ? "no outcome" : "status " + o.status()
-            + ", closedWhileRunning " + o.closedWhileRunning()) + ", error " + error.get() + ", live "
-            + NativeMachine.live());
+        check("close() while running: the resume ends ABORTED, closedWhileRunning, freed by the worker",
+            !worker.isAlive() && error.get() == null && o != null && o.closedWhileRunning()
+            && aborted(o) && NativeMachine.live() == live, (o == null ? "no outcome" : show(o)) + ", error "
+            + error.get() + ", live " + NativeMachine.live());
         check("close() while running: LIVE == 0 at the end", NativeMachine.live() == 0, "live " + NativeMachine.live());
     }
 
@@ -890,9 +931,11 @@ public final class BridgeProbe {
 
     /**
      * close() and resume start together on two threads. close() first spins for a seeded random 0-150 us, so it
-     * comes before, during or after the resume (which makes 200 host calls before it yields). When the JVM sees one
-     * CPU, the two threads never run at the same time: close() lands during a resume only when the scheduler
-     * preempts the resume, which may never happen in 300 rounds. There a round during the resume is not required.
+     * comes before, during or after the resume (which makes 200 host calls before it yields). During it, close()
+     * interrupts the resume (S6a): it ends ABORTED, or YIELD if it had yielded already, closedWhileRunning both
+     * ways. When the JVM sees one CPU, the two threads never run at the same time: close() lands during a resume
+     * only when the scheduler preempts the resume, which may never happen in 300 rounds. There a round during the
+     * resume is not required.
      */
     private static void testCloseRace() throws Exception {
         FakeHost host = new FakeHost("t").fn("n", req -> NONE);
@@ -931,9 +974,11 @@ public final class BridgeProbe {
             a.join(TimeUnit.SECONDS.toMillis(WAIT_S));
             b.join(TimeUnit.SECONDS.toMillis(WAIT_S));
             Object r = result.get();
-            if (r instanceof NativeMachine.Outcome o && o.status() == NativeMachine.ST_YIELD) {
-                if (o.closedWhileRunning()) during[0]++;
-                else after[0]++;
+            if (r instanceof NativeMachine.Outcome o && o.closedWhileRunning()
+                && (aborted(o) || o.status() == NativeMachine.ST_YIELD)) {
+                during[0]++;
+            } else if (r instanceof NativeMachine.Outcome o && o.status() == NativeMachine.ST_YIELD) {
+                after[0]++;
             } else if (r instanceof IllegalStateException e && "Machine has been closed".equals(e.getMessage())) {
                 before[0]++;
             } else {
@@ -952,6 +997,275 @@ public final class BridgeProbe {
             && NativeMachine.leaked() == 0 && (during[0] > 0 || oneCpu) && before[0] + after[0] > 0,
             "close() came before the resume " + before[0] + " times, during it "
             + during[0] + " (closedWhileRunning), after it " + after[0] + (details.isEmpty() ? "" : "; " + details));
+    }
+
+    // ---- S6a: aborts (docs/port-1.21.1/S6a.md section 6.2, Tier 1 items 19-25 and 27) -----------------------------
+
+    /**
+     * Items 19-22 and 24, and stateText: a hard and a soft abort of a runaway loop from another thread, a soft request
+     * cleared before the resume, a hard one pending at entry, and interrupt after the free.
+     */
+    private static void testAborts() throws Exception {
+        AtomicInteger nCalls = new AtomicInteger();
+        FakeHost host = new FakeHost("t").fn("n", req -> {
+            nCalls.incrementAndGet();
+            return NONE;
+        });
+        int live = NativeMachine.live();
+
+        NativeMachine hard = host.create("while true do end");
+        Stopped s = stopRunning(hard, () -> hard.stateName().equals("running"), "bridge-intr",
+            vm -> vm.interrupt(NativeMachine.RQ_HARD));
+        check("interrupt(RQ_HARD) from another thread 50 ms into while true do end: ABORTED, not closedWhileRunning,"
+            + " freed", aborted(s.outcome()) && !s.outcome().closedWhileRunning() && NativeMachine.live() == live,
+            s.detail());
+
+        NativeMachine soft = host.create("while true do end");
+        s = stopRunning(soft, () -> soft.stateName().equals("running"), "bridge-intr",
+            vm -> vm.interrupt(NativeMachine.RQ_SOFT));
+        String[] lines = s.outcome() == null || s.outcome().message() == null ? new String[0]
+            : s.outcome().message().text().split("\n", 3);
+        check("interrupt(RQ_SOFT) from another thread 50 ms into while true do end: ERROR, " + SOFT_LINE
+            + ", then stack traceback:, freed", s.outcome() != null && s.outcome().status() == NativeMachine.ST_ERROR
+            && !s.outcome().closedWhileRunning() && lines.length >= 2 && lines[0].equals(SOFT_LINE)
+            && lines[1].equals("stack traceback:") && NativeMachine.live() == live, s.detail());
+
+        NativeMachine idle = host.create("for i = 1, 100000 do end\ncoroutine.yield()");
+        String[] texts = new String[4];
+        idle.interrupt(~(NativeMachine.RQ_SOFT | NativeMachine.RQ_HARD));   // bits interrupt ignores
+        texts[0] = idle.stateText();
+        long t0 = System.nanoTime();
+        idle.interrupt(NativeMachine.RQ_SOFT);
+        Thread.sleep(30);
+        idle.interrupt(NativeMachine.RQ_SOFT);   // no change: the time stays that of the first call
+        texts[1] = idle.stateText();
+        long msMax = (System.nanoTime() - t0) / 1_000_000;
+        idle.interrupt(0);
+        texts[2] = idle.stateText();
+        NativeMachine.Outcome o = idle.resume(null);
+        check("interrupt(~(RQ_SOFT | RQ_HARD)), RQ_SOFT, then 0, on an idle machine: the next resume runs its loop "
+            + "and yields", o.status() == NativeMachine.ST_YIELD && !o.closedWhileRunning(), show(o));
+        idle.close();
+        texts[3] = idle.stateText();
+        long ms = texts[1].matches("idle; abort requested \\(soft\\) \\d+ ms ago")
+            ? Long.parseLong(texts[1].replaceAll("\\D", "")) : -1;   // its only digits are the ms
+        check("stateText: idle (other bits ignored), the soft request timed from its first call, none after "
+            + "interrupt(0), closed after close()", texts[0].equals("idle; no abort requested") && ms >= 20
+            && ms <= msMax && texts[2].equals("idle; no abort requested")
+            && texts[3].equals("closed; no abort requested") && NativeMachine.live() == live,
+            String.join(" | ", texts) + " (20 to " + msMax + " ms expected)");
+
+        NativeMachine pending = host.create("t.n()\ncoroutine.yield()");
+        pending.interrupt(NativeMachine.RQ_HARD);
+        o = pending.resume(null);
+        check("interrupt(RQ_HARD) on an idle machine: the next resume is ABORTED at entry, t.n() not called, freed",
+            aborted(o) && !o.closedWhileRunning() && nCalls.get() == 0 && NativeMachine.live() == live,
+            show(o) + ", t.n() calls " + nCalls.get());
+        pending.close();   // a failed check above may leave it live
+
+        // interrupt records the request before its native call, so "no abort requested" means no native call.
+        Throwable t = thrown(() -> idle.interrupt(NativeMachine.RQ_SOFT | NativeMachine.RQ_HARD));
+        check("interrupt after close() of an idle machine: no throw, nothing recorded (no native call)", t == null
+            && idle.stateText().equals("closed; no abort requested"), t != null ? t.toString() : idle.stateText());
+        NativeMachine ended = host.create("");
+        o = ended.resume(null);
+        t = thrown(() -> ended.interrupt(NativeMachine.RQ_HARD));
+        check("interrupt after an outcome that freed the machine (RETURNED): no throw, nothing recorded (no native "
+            + "call)", o.status() == NativeMachine.ST_RETURNED && t == null && ended.stateText().equals(
+            "closed; no abort requested") && NativeMachine.live() == live, "status " + o.status() + ", "
+            + (t != null ? t.toString() : ended.stateText()));
+    }
+
+    /** Items 23 and 27: close() while a runaway loop runs, and a {@code load} reader that is a host function. */
+    private static void testAbortsByClose() throws Exception {
+        AtomicInteger wsCalls = new AtomicInteger(), nCalls = new AtomicInteger();
+        byte[] space = Wire.values(new Object[]{" "}, NO_UNKNOWN);
+        FakeHost host = new FakeHost("t")
+            .fn("ws", req -> {
+                wsCalls.incrementAndGet();
+                return space;
+            })
+            .fn("n", req -> {
+                nCalls.incrementAndGet();
+                return NONE;
+            });
+        int live = NativeMachine.live();
+
+        NativeMachine loop = host.create("while true do end");
+        Stopped s = stopRunning(loop, () -> loop.stateName().equals("running"), "bridge-closer", NativeMachine::close);
+        check("close() 50 ms into while true do end: close() returns within " + PROMPT_MS + " ms; the resume ends "
+            + "ABORTED, closedWhileRunning; the worker frees it", s.callMs() < PROMPT_MS && aborted(s.outcome())
+            && s.outcome().closedWhileRunning() && NativeMachine.live() == live, s.detail());
+        String text = loop.stateText();
+        check("stateText after close() while running: closed, the close request",
+            text.matches("closed; abort requested \\(close\\) \\d+ ms ago"), text);
+
+        // load(t.ws) reads " " for ever, through host calls with no bytecode between them (F56, I18).
+        String bios = "local f, e = load(t.ws)\nt.n()\nwhile true do end";
+        NativeMachine hard = host.create(bios);
+        s = stopRunning(hard, () -> wsCalls.get() > 0, "bridge-intr", vm -> vm.interrupt(NativeMachine.RQ_HARD));
+        check("load(t.ws), interrupt(RQ_HARD) 50 ms in: ABORTED within " + PROMPT_MS + " ms, not "
+            + "closedWhileRunning, t.n() not called, freed", aborted(s.outcome()) && !s.outcome().closedWhileRunning()
+            && s.ms() < PROMPT_MS && nCalls.get() == 0 && NativeMachine.live() == live, s.detail() + ", t.ws() calls "
+            + wsCalls.get() + ", t.n() calls " + nCalls.get());
+        wsCalls.set(0);
+        nCalls.set(0);
+        NativeMachine closed = host.create(bios);
+        s = stopRunning(closed, () -> wsCalls.get() > 0, "bridge-closer", NativeMachine::close);
+        check("load(t.ws), close() 50 ms in: ABORTED within " + PROMPT_MS + " ms, closedWhileRunning, t.n() not "
+            + "called, freed", aborted(s.outcome()) && s.outcome().closedWhileRunning() && s.ms() < PROMPT_MS
+            && nCalls.get() == 0 && NativeMachine.live() == live, s.detail() + ", t.ws() calls " + wsCalls.get()
+            + ", t.n() calls " + nCalls.get());
+    }
+
+    /**
+     * Item 25: close() races resume as in {@link #testCloseRace} (after a seeded 0-150 us), while two more threads
+     * call interrupt 3 times each, every call after a seeded 0-100 us, with seeded random bits (0-3: none, soft,
+     * hard, both). Every round must end one of the counted ways, with one free and no leak.
+     */
+    private static void testAbortRace() throws Exception {
+        FakeHost host = new FakeHost("t").fn("n", req -> NONE);
+        long seed = 25;
+        Random rnd = new Random(seed);
+        int live = NativeMachine.live(), leaked = NativeMachine.leaked(), rounds = 300;
+        String[] names = {"IllegalStateException (closed before)", "YIELD (after)", "ABORTED (a HARD)",
+            "ABORTED with closedWhileRunning", "YIELD with closedWhileRunning", "ERROR (soft abort)", "other"};
+        int[] ends = new int[names.length];
+        List<String> details = new ArrayList<>();
+        for (int i = 0; i < rounds; i++) {
+            NativeMachine vm = host.create("for i = 1, 200 do t.n() end coroutine.yield()");
+            long closeNs = rnd.nextInt(150_000);
+            Random bits1 = new Random(rnd.nextLong()), bits2 = new Random(rnd.nextLong());
+            CyclicBarrier barrier = new CyclicBarrier(4);
+            AtomicReference<Object> result = new AtomicReference<>();
+            AtomicInteger sent = new AtomicInteger();   // the bits the interrupters passed, ORed
+            List<Thread> threads = List.of(
+                racer("bridge-race-resume", barrier, details, () -> {
+                    try {
+                        result.set(vm.resume(null));
+                    } catch (IllegalStateException e) {
+                        result.set(e);
+                    }
+                }),
+                racer("bridge-race-close", barrier, details, () -> {
+                    spin(closeNs);
+                    vm.close();
+                }),
+                racer("bridge-race-intr-1", barrier, details, () -> interrupts(vm, bits1, sent)),
+                racer("bridge-race-intr-2", barrier, details, () -> interrupts(vm, bits2, sent)));
+            for (Thread th : threads) {
+                th.join(TimeUnit.SECONDS.toMillis(WAIT_S));
+                if (th.isAlive()) detail(details, "round " + i + ": " + th.getName() + " did not finish in " + WAIT_S
+                    + " s");
+            }
+            Object r = result.get();
+            int k = names.length - 1;
+            if (r instanceof IllegalStateException e && "Machine has been closed".equals(e.getMessage())) {
+                k = 0;
+            } else if (r instanceof NativeMachine.Outcome o) {
+                // Without closedWhileRunning, an ABORTED needs a HARD; a soft abort always needs a SOFT.
+                if (o.status() == NativeMachine.ST_YIELD) k = o.closedWhileRunning() ? 4 : 1;
+                else if (aborted(o) && o.closedWhileRunning()) k = 3;
+                else if (aborted(o) && (sent.get() & NativeMachine.RQ_HARD) != 0) k = 2;
+                else if (o.status() == NativeMachine.ST_ERROR && firstLine(o).equals(SOFT_LINE)
+                    && (sent.get() & NativeMachine.RQ_SOFT) != 0) k = 5;
+            }
+            ends[k]++;
+            if (k == names.length - 1) detail(details, "round " + i + ": " + r);
+            vm.close();
+            if (NativeMachine.live() != live) detail(details, "round " + i + ": live " + NativeMachine.live());
+        }
+        StringBuilder counts = new StringBuilder("seed " + seed);
+        for (int k = 0; k < names.length; k++) counts.append(", ").append(names[k]).append(' ').append(ends[k]);
+        check("close() and interrupt racing resume, " + rounds + " rounds: each ends a known way; one free each, no "
+            + "leak", ends[names.length - 1] == 0 && details.isEmpty() && NativeMachine.leaked() == leaked
+            && NativeMachine.live() == live, counts + (details.isEmpty() ? "" : "; " + details));
+    }
+
+    /**
+     * One interrupter of {@link #testAbortRace}: 3 calls, each after a random 0-100 us, with random bits 0-3, ORed
+     * into sent.
+     */
+    private static void interrupts(NativeMachine vm, Random rnd, AtomicInteger sent) {
+        for (int i = 0; i < 3; i++) {
+            spin(rnd.nextInt(100_000));
+            int bits = rnd.nextInt(4);
+            sent.accumulateAndGet(bits, (x, y) -> x | y);   // before the call: the resume may see it at once
+            vm.interrupt(bits);
+        }
+    }
+
+    /** What {@link #stopRunning} saw. outcome: null if the resume threw or did not end; times in ms from the call. */
+    private record Stopped(NativeMachine.Outcome outcome, Throwable error, double ms, double callMs) {
+        String detail() {
+            return (outcome != null ? show(outcome) : error != null ? "the resume threw " + error
+                : "the resume did not end in " + WAIT_S + " s") + String.format(", the resume returned %.3f ms after "
+                + "the call, which took %.3f ms", ms, callMs);
+        }
+    }
+
+    /**
+     * Resumes vm on bridge-worker; once ready is true (or the resume ended), calls stop 50 ms later on a thread of
+     * that name. Each wait is bounded by WAIT_S: a stop that does not work fails a check, then close() is tried; if
+     * that fails too, the worker (a daemon, like its section) spins on in the background.
+     */
+    private static Stopped stopRunning(NativeMachine vm, BooleanSupplier ready, String name,
+                                       Consumer<NativeMachine> stop) throws Exception {
+        AtomicReference<NativeMachine.Outcome> outcome = new AtomicReference<>();
+        AtomicReference<Throwable> error = new AtomicReference<>();
+        long[] at = new long[3];   // System.nanoTime(): the call of stop, its return, the return of the resume
+        Thread worker = new Thread(() -> {
+            try {
+                outcome.set(vm.resume(null));
+            } catch (Throwable t) {
+                error.set(t);
+            }
+            at[2] = System.nanoTime();
+        }, "bridge-worker");
+        worker.start();
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_S);
+        while (!ready.getAsBoolean() && worker.isAlive() && System.nanoTime() < until) Thread.sleep(1);
+        onThread(name, () -> {
+            Thread.sleep(50);
+            at[0] = System.nanoTime();
+            stop.accept(vm);
+            at[1] = System.nanoTime();
+            return null;
+        });
+        worker.join(TimeUnit.SECONDS.toMillis(WAIT_S));
+        boolean ended = !worker.isAlive();
+        if (!ended) {   // the stop failed: close() may still end the runaway, so later live() checks stay valid
+            vm.close();
+            worker.join(TimeUnit.SECONDS.toMillis(WAIT_S));
+        }
+        return new Stopped(ended ? outcome.get() : null, error.get(), ended ? (at[2] - at[0]) / 1e6 : Double.NaN,
+            (at[1] - at[0]) / 1e6);
+    }
+
+    /** Starts a thread that waits at barrier, then runs body; what it throws goes to details. */
+    private static Thread racer(String name, CyclicBarrier barrier, List<String> details, Body body) {
+        Thread t = new Thread(() -> {
+            try {
+                barrier.await(WAIT_S, TimeUnit.SECONDS);
+                body.run();
+            } catch (Throwable e) {
+                detail(details, name + ": " + e);
+            }
+        }, name);
+        t.start();
+        return t;
+    }
+
+    /** Adds line to details, which a failed check prints; at most 5 lines. */
+    private static void detail(List<String> details, String line) {
+        synchronized (details) {
+            if (details.size() < 5) details.add(line);
+        }
+    }
+
+    private static void spin(long ns) {
+        long until = System.nanoTime() + ns;
+        while (System.nanoTime() < until) Thread.onSpinWait();
     }
 
     // ---- 8. Local references --------------------------------------------------------------------------------------
@@ -1885,6 +2199,22 @@ public final class BridgeProbe {
         }
     }
 
+    /** What body threw, or null. */
+    private static Throwable thrown(Body body) {
+        try {
+            body.run();
+            return null;
+        } catch (Throwable t) {
+            return t;
+        }
+    }
+
+    /** An {@link NativeMachine#ST_ABORTED} outcome with the abort text and no traceback. */
+    private static boolean aborted(NativeMachine.Outcome o) {
+        return o != null && o.status() == NativeMachine.ST_ABORTED && o.message() != null
+            && ABORT_TEXT.equals(o.message().text()) && o.message().tracebackAt() == -1;
+    }
+
     private static void expectCreateFails(String name, long mem, byte[] spec, String bios, Predicate<String> ok) {
         int live = NativeMachine.live();
         try {
@@ -1964,6 +2294,11 @@ public final class BridgeProbe {
 
     private static String show(Wire.Message m) {
         return "\"" + esc(m.text()) + "\", tracebackAt " + m.tracebackAt();
+    }
+
+    private static String show(NativeMachine.Outcome o) {
+        return "status " + o.status() + ", message " + (o.message() == null ? "none" : show(o.message()))
+            + ", closedWhileRunning " + o.closedWhileRunning();
     }
 
     /** Printable ASCII, cut to 300 chars. */
