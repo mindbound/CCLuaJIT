@@ -61,14 +61,15 @@ public final class NativeMachine {
     }
 
     /** The native ABI version this class needs ({@code CCLJ_ABI} in cclj_machine.h). */
-    public static final int ABI = 3;
+    public static final int ABI = 4;
 
     /**
      * Status codes of the native calls (cclj_machine.h). {@link #ST_BUSY}: another call owned the native machine,
      * which only a broken lock allows; nothing was done, the native message was not read (it is the owner's), and
      * {@link #resume} does not free the handle either.
      */
-    public static final int ST_OK = 0, ST_YIELD = 1, ST_RETURNED = 2, ST_ERROR = 3, ST_INTERNAL = 4, ST_BUSY = 5;
+    public static final int ST_OK = 0, ST_YIELD = 1, ST_RETURNED = 2, ST_ERROR = 3, ST_INTERNAL = 4, ST_BUSY = 5,
+        ST_ABORTED = 6;
 
     /** The message of an {@link #ST_BUSY} outcome. */
     static final String BUSY_TEXT = "machine is busy";
@@ -315,4 +316,7 @@ public final class NativeMachine {
     private static native byte[] nMessage(long h);
 
     private static native int nFree(long h);
+
+    // The exception to the rule above: any thread, under the lock while the handle is not 0. h == 0 does nothing.
+    static native void nInterrupt(long h, int bits);   // package-private: NativeLibrary links it
 }

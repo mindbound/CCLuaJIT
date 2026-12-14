@@ -15,6 +15,8 @@
 #                     fails if it contains a forbidden name, so "Critical" catches every Get/Release*Critical.
 #                     nm also checks that machine.o and jni_machine.o reference none of the forbidden Lua
 #                     functions, however the source spells the call (a macro, token pasting).
+#   lua_sethook once  The scanned files name lua_sethook exactly once, in machine.c (load_body step 8, S6a.md
+#                     section 4.6), with comments and literals removed. nm: jni_machine.o does not reference it.
 #   writable statics  No mutable static data (M1.md section 3.13, I4): nm shows no b, B, d, D, C, G, S, V or v
 #                     symbol in machine.o and jni_machine.o. V and v are weak data ("__attribute__((weak)) int x").
 #                     Section symbols are ignored: MinGW objects always have .bss and .data. Only names that
@@ -191,8 +193,9 @@ end
 
 echo "== forbidden names (natives/src except cclj.c; comments and literals removed)"
 FORBIDDEN="FindClass NewGlobalRef NewWeakGlobalRef NewStringUTF GetStringUTFChars Critical ThrowNew
-           lua_pushlightuserdata luaL_openlibs lua_sethook luaL_traceback"
-FORBIDDEN_LUA="lua_pushlightuserdata luaL_openlibs lua_sethook luaL_traceback"   # the ones nm can see
+           lua_pushlightuserdata luaL_openlibs luaL_traceback"
+FORBIDDEN_LUA="lua_pushlightuserdata luaL_openlibs luaL_traceback"   # the ones nm can see
+# lua_sethook is allowed once, in machine.c (below); nm still checks that jni_machine.o does not reference it.
 # The *.c and *.h files, and every other file of natives/src that the bridge sources include.
 ALL_SRC=()
 while IFS= read -r f; do ALL_SRC+=("$f"); done < <(src_files machine.c jni_machine.c cclj_machine.h)
@@ -207,6 +210,17 @@ for f in "${scanned[@]}"; do
       BEGIN { n = split(names, fb, /[[:space:]]+/) }
       { for (k = 1; k <= n; k++) if (fb[k] != "" && index($2, fb[k])) { print $1 ": " $2; break } }')
 done
+end
+begin "lua_sethook exactly once in ${scanned[*]}, in machine.c"
+hooks=()
+for f in "${scanned[@]}"; do
+  while IFS= read -r hit; do hooks+=("$f:$hit"); done < <(
+    strip_c 0 "$SRC/$f" | grep -noE '[A-Za-z_][A-Za-z0-9_]*' | awk -F: 'index($2, "lua_sethook") { print $1 ": " $2 }')
+done
+if [ ${#hooks[@]} != 1 ] || [[ ${hooks[0]} != machine.c:*": lua_sethook" ]]; then
+  bad "found ${#hooks[@]} identifiers that contain lua_sethook; want exactly lua_sethook, once, in machine.c"
+  for h in "${hooks[@]}"; do bad "$h"; done
+fi
 end
 
 echo "== objects"
@@ -253,11 +267,13 @@ for o in "${STATIC_FREE[@]}"; do
   done <<< "$syms"
   end
 done
-begin "no reference to $(echo $FORBIDDEN_LUA | sed 's/ /, /g') in ${STATIC_FREE[*]} (nm)"
+begin "no reference to $(echo $FORBIDDEN_LUA | sed 's/ /, /g') in ${STATIC_FREE[*]}, or to lua_sethook in jni_machine.o"
 for o in "${STATIC_FREE[@]}"; do
   syms=$(nm_symbols "$OBJDIR/$o") || die "nm cannot read $OBJDIR/$o"
+  names=$FORBIDDEN_LUA
+  if [ "$o" = jni_machine.o ]; then names="$names lua_sethook"; fi
   while read -r type name; do
-    for fb in $FORBIDDEN_LUA; do
+    for fb in $names; do
       if [ "$name" = "$fb" ]; then bad "$o: $type $name"; fi
     done
   done <<< "$syms"

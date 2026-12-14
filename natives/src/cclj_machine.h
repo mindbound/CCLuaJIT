@@ -11,12 +11,24 @@
 **   PROTECTED      a lua_cpcall body, or a function that runs only inside one: any Lua call in it may raise.
 **   LUA_CFUNCTION  api_call (called by Lua), or a function that only api_call calls: may raise in phases 1 and 3
 **                  only, never in phase 2 (the host call).
+**   HOOK           cm_hook and the functions only it calls: the count hook (S6a). It runs on the thread of the
+**                  lua_resume, between two bytecodes of any coroutine of the machine, or inside a C library function
+**                  or VM helper that polls (patch 07; frame 0 is that C function, or for lj_meta_cat's poll the Lua
+**                  function of the concatenation, F76; nothing is yieldable). It may raise or throw
+**                  the abort error (luaJIT_abort, D49), and may yield only in the bios coroutine, when
+**                  lua_isyieldable. It never calls Java. A path that returns normally calls no Lua API function
+**                  that allocates or runs the GC: string.format and table.concat poll with their output in
+**                  G->tmpbuf (I21).
 **   NO_LUA         jni_machine.c: makes no Lua call at all.
 ** raise_text and push_value carry both PROTECTED and LUA_CFUNCTION, because both kinds of function call them.
+** push_abort_text carries HOOK and LUA_CFUNCTION: cm_hook and api_call's guard both call it.
 **
 ** Thread rules:
 ** - A machine may be used from any thread, but by one thread at a time, and only while it is alive (until
 **   cm_free returns CM_ST_OK). NativeMachine's Java monitor enforces both.
+** - The one exception (S6a): cm_request may run on any thread while the machine is alive, also while another thread
+**   owns it and from a cm_host_fn. It touches only intr_req (atomics) and calls luaJIT_interrupt. A cm_request that
+**   overlaps cm_free is a use after free: NativeMachine calls it only under its lock while the handle is not 0.
 ** - The C busy flag (an atomic compare-and-swap in cm_load, cm_resume and cm_free) is a second line of defence
 **   against a second call while the machine is alive. That call returns CM_ST_BUSY and writes nothing into the
 **   machine: the owner's Lua state, allocations and message stay as they are. The message belongs to the owner,
@@ -55,8 +67,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CCLJ_ABI 3                 /* NativeMachine.ABI must match; checked once after System.load. 3 (S2):
-                                      cm_resume takes events; the message after CM_ST_YIELD is the filter record */
+#define CCLJ_ABI 4                 /* NativeMachine.ABI must match; checked once after System.load. 3 (S2): events
+                                      and the filter record. 4 (S6a): cm_request and CM_ST_ABORTED */
 
 /* Status codes of cm_load, cm_resume and cm_free. */
 #define CM_ST_OK        0          /* cm_load: bios compiled */
@@ -67,7 +79,15 @@
                                       An event refused before any Lua call leaves the machine as it was (I10);
                                       Java frees it anyway */
 #define CM_ST_BUSY      5          /* another call owns the machine: nothing done or written, no message */
-/* No other status. 6 stays reserved for S6a's CM_ST_ABORTED -> TIMEOUT. */
+#define CM_ST_ABORTED   6          /* S6a: a hard abort, or close() while running, ended the machine ->
+                                      MachineResult.TIMEOUT; dead; message CM_ABORT_TEXT, no traceback */
+
+/* Request bits of cm_request (S6a). */
+#define CM_RQ_SOFT   0x1u          /* TimeoutState.isSoftAborted() */
+#define CM_RQ_HARD   0x2u          /* TimeoutState.isHardAborted() */
+#define CM_RQ_CLOSE  0x4u          /* close() while a resume runs; never cleared */
+#define CM_RQ_ALL    0x7u
+#define CM_ABORT_TEXT "Too long without yielding"   /* CC:T's TimeoutState.ABORT_MESSAGE */
 
 /* Return codes of a cm_host_fn. Anything but CM_HOST_OK makes api_call raise a fixed level-0 error. */
 #define CM_HOST_OK       0
@@ -125,7 +145,9 @@ int  cm_load(cm_machine *m, const unsigned char *spec, size_t spec_len,
 ** first resume. A malformed record gives CM_ST_INTERNAL "corrupt event"; a record of more than CM_EVENT_MAX
 ** values (CM_EVENT_MAX - 1 on the first resume) gives CM_ST_INTERNAL "event has too many values". Both come
 ** before any Lua call and leave the machine as it was (I10). After CM_ST_YIELD the message is the filter record.
-** CM_ST_YIELD | CM_ST_RETURNED | CM_ST_ERROR | CM_ST_INTERNAL | CM_ST_BUSY.
+** CM_ST_ABORTED when a hard abort or CLOSE ended the machine (in the hook or in api_call's guard), or when HARD or
+** CLOSE was set at entry (then no Lua call).
+** CM_ST_YIELD | CM_ST_RETURNED | CM_ST_ERROR | CM_ST_INTERNAL | CM_ST_BUSY | CM_ST_ABORTED.
 */
 int  cm_resume(cm_machine *m, cm_host_fn fn, void *host,
                const unsigned char *event, size_t event_len);
@@ -142,6 +164,13 @@ const unsigned char *cm_message(const cm_machine *m, size_t *len, size_t *tb_off
 ** call owns it (then nothing is freed); CM_ST_INTERNAL if its magic is not CM_MAGIC (a test tripwire).
 */
 int  cm_free(cm_machine *m);
+
+/* UNPROTECTED, any thread (the exception above), also from a cm_host_fn. With CM_RQ_CLOSE in bits: adds CLOSE and
+** leaves SOFT and HARD as they are. Otherwise: bits replace SOFT and HARD (the TimeoutState flags as they are now;
+** 0 clears both), and CLOSE stays. If any bit is set afterwards, calls luaJIT_interrupt. Never blocks, allocates,
+** raises, or takes the busy flag. CM_ST_OK; CM_ST_INTERNAL for NULL or a wrong magic (nothing written).
+*/
+int  cm_request(cm_machine *m, uint32_t bits);
 
 #ifdef CCLJ_TEST
 /* Test builds only (machine-test.sh); release builds have no cm_test_ symbol.
@@ -162,6 +191,14 @@ int  cm_free(cm_machine *m);
 **   with cm_test_limit. Between calls only.
 ** cm_test_grow(m, ...): in the last event push, the return of lua_checkstack(co, n + 1) and lua_status(co) just
 **   before and just after it (all -1 before the first).
+** cm_test_abort(m, ...): aborting, soft_done, intr_req and the number of hook calls (S6a). Between calls, or from a
+**   cm_host_fn on the owner thread (phase 2), where Tier 0 counts the host calls made while aborting is 1 (13d).
+**   The Tier 0 case watchdog also calls it from its own thread while a resume runs. That read races with the hook
+**   and serves only the diagnostic line printed before exit 1.
+** cm_test_i21break(m, mode): mode 1 makes every normal return of cm_hook first call lua_pushfstring and lua_pop;
+**   mode 2 makes it first call lua_gc(L, LUA_GCCOLLECT, 0); mode 0 restores the design. It breaks I21 on purpose,
+**   so that Tier 0 13r and 13s run what I21 protects, and run the I22 sites under a hook that breaks I21 (F75).
+**   Only the owner thread calls it, between calls.
 */
 long  cm_test_fail_after(long n);
 void *cm_test_state(cm_machine *m);
@@ -172,6 +209,8 @@ int   cm_test_cotop_resume(const cm_machine *m);
 void  cm_test_on_leave(cm_machine *m, void (*fn)(void *), void *ud);
 void  cm_test_grow_fail(cm_machine *m, int on);
 void  cm_test_grow(const cm_machine *m, int *ret, int *status_before, int *status_after);
+void  cm_test_abort(const cm_machine *m, int *aborting, int *soft_done, uint32_t *req, long *hooks);
+void  cm_test_i21break(cm_machine *m, int mode);
 #endif
 
 #endif

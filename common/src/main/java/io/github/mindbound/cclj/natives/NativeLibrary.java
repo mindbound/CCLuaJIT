@@ -14,7 +14,8 @@ import java.nio.file.Path;
  * of memory, say), which says nothing about the library: it is thrown and not kept, so the next call tries again.
  * <p>
  * A library from an older build without {@code nAbi} fails with {@link UnsatisfiedLinkError}, like a library whose
- * ABI does not match.
+ * ABI does not match. The first call also links {@code NativeMachine.nInterrupt}, so a library without it fails the
+ * same way.
  */
 public final class NativeLibrary {
     private static volatile Path loaded;   // written once, under the class lock
@@ -45,6 +46,9 @@ public final class NativeLibrary {
                 throw new UnsatisfiedLinkError("native ABI " + abi + " of " + p + " does not match the Java ABI "
                     + NativeMachine.ABI + " (a library from another build of CCLuaJIT?)");
             }
+            // Links nInterrupt now, under this class lock only: a library without it fails here, sticky, and not
+            // inside a TimeoutState listener (docs/port-1.21.1/S6a.md section 4.4). h == 0 does nothing.
+            NativeMachine.nInterrupt(0, 0);
         } catch (VirtualMachineError e) {
             throw e;   // not sticky: loading the same file again is safe (System.load of a loaded path does nothing)
         } catch (IOException | RuntimeException | Error e) {

@@ -17,6 +17,8 @@
 **   lua_tonumber on a LUA_TNUMBER only (S2), lua_checkstack (a failed growth resets co's status, F19), lua_xmove
 **   after the check above, lua_resume while the machine is not dead, lua_getstack, and lua_getinfo with "Sln"
 **   only.
+** - lua_sethook is called once, in load_body step 8. The hook (cm_hook, tag HOOK) is the only code that yields or
+**   raises outside a lua_cpcall body or api_call, and it yields only in the bios coroutine.
 ** - No mutable static state (release builds), no exit, and no output except cm_panic's one line. Debug and test
 **   builds add CM_CHECK, which prints one line and aborts.
 ** - Every copy is bounded; wire decoders use size_t arithmetic and check every length.
@@ -28,6 +30,7 @@
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
+#include "luajit.h"   /* luaJIT_interrupt; luaJIT_abort and LUAJIT_ERRABORT (patch 01, D49) */
 
 #include "cclj_machine.h"
 
@@ -50,6 +53,9 @@ _Static_assert(CM_FILTER_MAX + 5 == CM_MSG_MAX, "a filter record of CM_FILTER_MA
 #define CM_NEW        0   /* not resumed yet (or not loaded yet) */
 #define CM_SUSPENDED  1   /* yielded */
 #define CM_DEAD       2   /* returned, raised, or failed to load: never resumed again */
+
+/* Bytecodes between two regular runs of the count hook (S6a, D42). A request sets the count to 1. */
+#define CM_HOOK_COUNT 10000
 
 /* Traceback elision, as LuaJIT's own traceback does it: 12 leading frames, "...", 10 trailing frames. */
 #define TB_LEVELS1  12
@@ -74,13 +80,16 @@ static void cm_check_failed(int line, const char *what)
 
 struct cm_machine {
   unsigned char pad0[64];    /* calloc only guarantees 16-byte alignment, so intr_req has 64 bytes of padding */
-  uint32_t intr_req;         /* on each side to own its cache line. S6a: written by other threads. Unused in S1 */
+  uint32_t intr_req;         /* on each side to own its cache line. S6a: CM_RQ_* bits; any thread, __atomic only
+                                (cm_request, cm_hook, api_call, cm_resume) */
   unsigned char pad1[60];
   uint32_t magic;            /* CM_MAGIC live, CM_MAGIC_FREED after free: a test tripwire, not a defence */
   int busy;                  /* __atomic CAS 0->1 (ACQUIRE) in cm_load/cm_resume/cm_free; store 0 (RELEASE) on exit */
   int state;                 /* CM_NEW, CM_SUSPENDED, CM_DEAD: the bios coroutine (F4) */
   lua_State *L;              /* main thread: runs only our cpcall bodies, never Lua code */
   int co_ref;                /* registry ref of the bios coroutine; re-fetched and type-checked per resume */
+  lua_State *co_L;           /* S6a, VM thread only: the bios coroutine. resume_body writes it before each lua_resume;
+                                L's index 1 anchors co for the whole resume. cm_hook only compares it with L. */
   uint32_t nfn;              /* number of host functions (bounds check) */
   lua_Alloc orig_alloc; void *orig_ud;   /* LuaJIT's allocator; restored before lua_close */
   size_t used, limit;        /* bytes through the wrapper */
@@ -94,8 +103,14 @@ struct cm_machine {
   lua_Number err_num;        /* a number for render_error or the filter -> their number bodies */
   uint64_t id_key;           /* SecureRandom; keys the "<type>: %08x" hash (patch 10 reuses it in M2) */
   size_t msg_len, msg_tb;    /* msg_tb: offset of the traceback in msg, SIZE_MAX if none (D7) */
+  int aborting;              /* S6a, VM thread only: the hook or api_call's guard began a hard abort; never cleared */
+  int soft_done;             /* S6a, VM thread only: this work unit raised its soft abort (cm_resume clears it) */
+  int abort_ref;             /* S6a, D49: registry ref of the interned CM_ABORT_TEXT; load_body step 7b writes it
+                                once, before the hook exists; push_abort_text reads it */
   unsigned char msg[CM_MSG_MAX];
 #ifdef CCLJ_TEST
+  long test_hooks;           /* cm_test_abort: hook calls */
+  int test_i21break;         /* cm_test_i21break: 0, or the mode that breaks I21 on a normal return (13r, 13s) */
   int test_cotop_before, test_cotop_after;   /* lua_gettop(co) around append_traceback (cm_test_cotop) */
   int test_cotop_resume;                     /* lua_gettop(co) when the resume starts, before the event is pushed */
   int test_grow_fail;                        /* cm_test_grow_fail: one-shot */
@@ -169,6 +184,20 @@ void cm_test_grow(const cm_machine *m, int *ret, int *status_before, int *status
   *status_before = m->test_grow_before;
   *status_after = m->test_grow_after;
 }
+
+/* UNPROTECTED. Between calls, or from a host function on the owner thread. The case watchdog's call from another
+** thread while a resume runs races with the hook; it serves only a diagnostic line.
+*/
+void cm_test_abort(const cm_machine *m, int *aborting, int *soft_done, uint32_t *req, long *hooks)
+{
+  *aborting = m->aborting;
+  *soft_done = m->soft_done;
+  *req = __atomic_load_n(&m->intr_req, __ATOMIC_SEQ_CST);
+  *hooks = m->test_hooks;
+}
+
+/* UNPROTECTED. Owner thread, between calls only. */
+void cm_test_i21break(cm_machine *m, int mode) { m->test_i21break = mode; }
 #else
 #define test_alloc_ok() 1
 #endif
@@ -529,6 +558,17 @@ static const char *host_error_text(int rc)
   }
 }
 
+/* HOOK and LUA_CFUNCTION (phase 1): cm_hook and api_call's guard both call it (S6a, D49).
+** Pushes the hard-abort value: the CM_ABORT_TEXT string that load_body step 7b interned and anchored in the
+** registry. lua_rawgeti allocates nothing and runs no GC step, so under an exhausted cap the push cannot raise
+** "not enough memory" in place of the abort (F51). The value is never shown: resume_body writes CM_ABORT_TEXT
+** itself, and no Lua code runs after a catch.
+*/
+static void push_abort_text(cm_machine *m, lua_State *L)
+{
+  lua_rawgeti(L, LUA_REGISTRYINDEX, m->abort_ref);
+}
+
 /* PROTECTED or LUA_CFUNCTION (phases 1 and 3): both kinds of function call it. Raises s as it is, without a
 ** position. Never returns.
 */
@@ -553,9 +593,10 @@ static void push_value(lua_State *L, const wire_val *v)
 }
 
 /* LUA_CFUNCTION. Every API method is this C closure; upvalue 1 is its function index (a number).
-** Phase 1 (may raise): encode the arguments into req_buf. Phase 2 (no Lua call): the host call. Phase 3 (may
-** raise): check the reply and push its values, or raise its error. A raise can leave only the machine's own
-** buffers half-written: nothing here holds a malloc block, a lock or a JNI frame across a Lua call.
+** Phase 1 (may raise): the host-call guard (S6a, I18), then encode the arguments into req_buf. Phase 2 (no Lua
+** call): the host call. Phase 3 (may raise): check the reply and push its values, or raise its error. A raise can
+** leave only the machine's own buffers half-written: nothing here holds a malloc block, a lock or a JNI frame
+** across a Lua call.
 */
 static int api_call(lua_State *L)
 {
@@ -569,6 +610,12 @@ static int api_call(lua_State *L)
 
   /* Phase 1. */
   if (m == NULL || m->host_fn == NULL) return luaL_error(L, "CCLuaJIT: host call outside a machine resume");
+  if (m->aborting || (__atomic_load_n(&m->intr_req, __ATOMIC_SEQ_CST) & (CM_RQ_HARD | CM_RQ_CLOSE)) != 0) {
+    m->aborting = 1;                              /* S6a, I18: no host call starts after a hard abort or CLOSE */
+    luaJIT_interrupt(L);                          /* re-arm, as the hook does (F37) */
+    push_abort_text(m, L);
+    return luaJIT_abort(L);                       /* the abort error, as the hook throws it (D49) */
+  }
   if (lua_type(L, lua_upvalueindex(1)) != LUA_TNUMBER) return luaL_error(L, "CCLuaJIT: bad host function index");
   d = lua_tonumber(L, lua_upvalueindex(1));
   if (!(d >= 0 && d < (lua_Number)m->nfn)) return luaL_error(L, "CCLuaJIT: bad host function index");
@@ -737,7 +784,9 @@ corrupt:
   raise_text(L, "CCLuaJIT: corrupt API table description");
 }
 
-/* PROTECTED. The body of cm_load (M1.md section 3.7, load_body steps 1-7). */
+static void cm_hook(lua_State *L, lua_Debug *ar);   /* HOOK, below: load_body step 8 installs it */
+
+/* PROTECTED. The body of cm_load (M1.md section 3.7, load_body steps 1-7; S6a.md section 4.2, steps 7b and 8). */
 static int load_body(lua_State *L)
 {
   cm_machine *m = machine_of(L);
@@ -812,6 +861,11 @@ static int load_body(lua_State *L)
   lua_xmove(L, co, 1);
   m->co_ref = luaL_ref(L, LUA_REGISTRYINDEX);
   lua_settop(L, 0);
+  /* 7b. The hard-abort value (D49), interned once while memory is still free; push_abort_text reads it. */
+  lua_pushliteral(L, CM_ABORT_TEXT);
+  m->abort_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+  /* 8. The count hook (S6a), on the creating thread: the only lua_sethook of the machine bridge (F36). */
+  lua_sethook(L, cm_hook, LUA_MASKCOUNT, CM_HOOK_COUNT);
   return 0;
 }
 
@@ -965,6 +1019,16 @@ static size_t cstr_len(const char *s, size_t max)
   return n;
 }
 
+/* UNPROTECTED (pure). The traceback's rule for a C frame, which soft_raise shares: a C function, or one of
+** LuaJIT's bytecode builtins (table.remove, string.len, ...), which are Lua functions named "[builtin:...]".
+*/
+static int frame_is_c(const lua_Debug *ar)
+{
+  size_t srclen = cstr_len(ar->short_src, LUA_IDSIZE - 1);
+  return (ar->what != NULL && strcmp(ar->what, "C") == 0) ||
+         (srclen >= 9 && memcmp(ar->short_src, "[builtin:", 9) == 0);
+}
+
 /* UNPROTECTED (pure). Formats one traceback line, "\n\t<frame>", from an ar that lua_getinfo(co, "Sln") filled.
 ** Cobalt's wording (F21). No address, "[builtin#N]", "[builtin:...]" or C function pointer is ever printed.
 */
@@ -974,8 +1038,7 @@ static int frame_text(char *out, size_t cap, const lua_Debug *ar)
   size_t srclen = cstr_len(ar->short_src, LUA_IDSIZE - 1);
   const char *kind = ar->what ? ar->what : "";
   const char *nw = ar->namewhat ? ar->namewhat : "";
-  /* LuaJIT's bytecode builtins (table.remove, string.len, ...) are Lua functions named "[builtin:...]". */
-  int cfunc = strcmp(kind, "C") == 0 || (srclen >= 9 && memcmp(ar->short_src, "[builtin:", 9) == 0);
+  int cfunc = frame_is_c(ar);
   int named = ar->name != NULL && nw[0] != '\0' && !(strcmp(nw, "local") == 0 && ar->name[0] == '(');
   if (named) {
     int nlen = (int)cstr_len(ar->name, TB_NAME_MAX);
@@ -1047,6 +1110,7 @@ static int resume_body(lua_State *L)
   lua_rawgeti(L, LUA_REGISTRYINDEX, m->co_ref);
   co = lua_tothread(L, -1);
   if (co == NULL) return raise_text(L, "bios coroutine missing");
+  m->co_L = co;   /* S6a: the hook may yield only in co (I20); L's index 1 keeps co alive for this resume */
   /* co stays at index 1 of L until this body returns. co_ref alone does not keep it alive here: once Lua can
   ** reach the registry (S4: debug.getregistry), the bios can remove co_ref, and an allocation on L before the
   ** last use of co (the number conversions in render_error and yield_filter) can run a GC cycle, which marks L's
@@ -1100,7 +1164,11 @@ static int resume_body(lua_State *L)
   }
   CM_CHECK(lua_gettop(L) == 1 && lua_gettop(co) == base + n);
   st = lua_resume(co, n);   /* 6 */
-  if (st == LUA_YIELD) {   /* 7 */
+  if (m->aborting || st == LUAJIT_ERRABORT) {   /* 7. S6a: YIELD (a hook yield), ERRABORT, ERRRUN, ERRMEM, */
+    m->state = CM_DEAD;                         /*    or 0 after a catch. No filter, render or traceback; */
+    msg_setz(m, CM_ABORT_TEXT);                 /*    DEAD keeps co from running again (F4, I16) */
+    m->result = CM_ST_ABORTED;
+  } else if (st == LUA_YIELD) {
     m->state = CM_SUSPENDED;
     m->result = CM_ST_YIELD;
     yield_filter(m, L, co);   /* the filter record; D25 may set ERROR and DEAD */
@@ -1146,7 +1214,12 @@ int cm_resume(cm_machine *m, cm_host_fn fn, void *host, const unsigned char *eve
   } else if (n > CM_EVENT_MAX - (m->state == CM_NEW ? 1u : 0u)) {   /* F23: the bios function is on co */
     msg_setz(m, "event has too many values");
     res = CM_ST_INTERNAL;
+  } else if ((__atomic_load_n(&m->intr_req, __ATOMIC_SEQ_CST) & (CM_RQ_HARD | CM_RQ_CLOSE)) != 0) {
+    m->state = CM_DEAD;   /* S6a: HARD or CLOSE at entry */
+    msg_setz(m, CM_ABORT_TEXT);
+    res = CM_ST_ABORTED;   /* no Lua call; the event is not delivered */
   } else {
+    m->soft_done = 0;   /* S6a: one cm_resume is one work unit (D37) */
     m->in_event = event; m->in_event_len = event_len; m->in_event_n = n;
     m->host_fn = fn;
     m->host = host;
@@ -1166,6 +1239,88 @@ int cm_resume(cm_machine *m, cm_host_fn fn, void *host, const unsigned char *eve
   }
   machine_leave(m);   /* every path after a successful enter */
   return res;
+}
+
+/* -- Count hook and requests (S6a) ----------------------------------------- */
+
+/* HOOK. Raises the soft abort, "<short_src>:<line>: " CM_ABORT_TEXT, with the position of the first Lua frame of
+** L, the running coroutine (Cobalt's position, F45), or CM_ABORT_TEXT alone if L has no Lua frame with a line.
+** lua_getinfo with "Sl" allocates nothing; only the push does, and its failure raises "not enough memory" in place
+** of the soft-abort text (F51). Never returns.
+*/
+static void soft_raise(lua_State *L)
+{
+  lua_Debug ar;
+  int level;
+  for (level = 0; lua_getstack(L, level, &ar); level++) {
+    if (lua_getinfo(L, "Sl", &ar) && !frame_is_c(&ar) && ar.currentline > 0) {
+      lua_pushfstring(L, "%s:%d: " CM_ABORT_TEXT, ar.short_src, ar.currentline);
+      lua_error(L);
+    }
+  }
+  lua_pushliteral(L, CM_ABORT_TEXT);
+  lua_error(L);
+}
+
+/* HOOK. The count hook, installed once by load_body step 8 (I13). Priority: a hard abort or CLOSE, then the soft
+** abort once per work unit, then nothing (PAUSE is not a bit, D21). A hard abort sets aborting and re-arms; it
+** yields in the bios coroutine when it can (I20), and elsewhere throws the abort error (I19, D49). A return that
+** is not a raise calls only machine_of and the atomics (I21): string.format and table.concat poll with their
+** output in G->tmpbuf. A spurious run (the regular count, a cleared request) returns, and sets no skip (I23).
+*/
+static void cm_hook(lua_State *L, lua_Debug *ar)
+{
+  cm_machine *m = machine_of(L);
+  uint32_t rq;
+  (void)ar;
+  if (m == NULL) return;
+#ifdef CCLJ_TEST
+  m->test_hooks++;
+#endif
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);        /* callhook's g->intr = 0 comes before this load (F42) */
+  rq = __atomic_load_n(&m->intr_req, __ATOMIC_SEQ_CST);
+  if (m->aborting || (rq & (CM_RQ_HARD | CM_RQ_CLOSE)) != 0) {
+    m->aborting = 1;
+    luaJIT_interrupt(L);                          /* re-arm: the next bytecode and the next trace entry (F37) */
+    if (L == m->co_L && lua_isyieldable(L)) {   /* a hook yield only in the bios coroutine; elsewhere the abort */
+      lua_yield(L, 0);                            /* error ends the coroutine (I20). A yield never returns (F38). */
+      return;
+    }
+    push_abort_text(m, L);                        /* elsewhere: the abort error (D49). Only the outermost */
+    luaJIT_abort(L);                              /* pcall of this C frame catches it; the next bytecode comes back */
+  }
+  if ((rq & CM_RQ_SOFT) != 0 && !m->soft_done) {
+    m->soft_done = 1;
+    soft_raise(L);
+  }
+#ifdef CCLJ_TEST
+  if (m->test_i21break == 1) { lua_pushfstring(L, "%s", "x"); lua_pop(L, 1); }   /* breaks I21 on purpose */
+  else if (m->test_i21break == 2) lua_gc(L, LUA_GCCOLLECT, 0);                   /* (S6a.md 4.1, 13r, 13s) */
+#endif
+}
+
+/* UNPROTECTED, any thread (I14), also from a cm_host_fn. Reads only magic (a tripwire) and m->L, which cm_new
+** writes once before the handle exists; touches intr_req only with atomics. Never reads or writes busy, state, msg,
+** result, aborting, soft_done, co_ref, co_L, used or limit. The ordering (F42): the requester updates the bits
+** (SEQ_CST), fences, then sets intr; callhook clears intr, and cm_hook fences, then loads the bits. If that load
+** misses the new bits, the requester's intr = 1 comes after callhook's intr = 0, so the hook runs again: a request
+** is never lost, only served one hook run later.
+*/
+int cm_request(cm_machine *m, uint32_t bits)
+{
+  uint32_t old, nw;
+  if (m == NULL || m->magic != CM_MAGIC) return CM_ST_INTERNAL;
+  bits &= CM_RQ_ALL;
+  old = __atomic_load_n(&m->intr_req, __ATOMIC_RELAXED);
+  do {
+    nw = (bits & CM_RQ_CLOSE) != 0 ? old | CM_RQ_CLOSE
+                                   : (old & CM_RQ_CLOSE) | (bits & (CM_RQ_SOFT | CM_RQ_HARD));
+  } while (!__atomic_compare_exchange_n(&m->intr_req, &old, nw, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+  if (nw != 0) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* the new bits before luaJIT_interrupt's plain stores (F42) */
+    luaJIT_interrupt(m->L);
+  }
+  return CM_ST_OK;
 }
 
 /* -- Lifecycle -------------------------------------------------------------- */

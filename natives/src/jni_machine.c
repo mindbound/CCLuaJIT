@@ -14,8 +14,9 @@
 **   allows. J4: no exception is pending when a native method returns. J5: every jsize conversion is bounded by
 **   CM_WIRE_MAX (or CM_MSG_MAX + 4).
 ** - The jlong handle is the cm_machine pointer. Java passes it only while it owns the machine (NativeMachine's
-**   lock and its running flag); cm_* calls check the busy flag again and return CM_ST_BUSY, which these functions
-**   pass on as it is, without reading the message (cclj_machine.h, thread rules).
+**   lock and its running flag), except nInterrupt, which Java calls under its lock from any thread while the
+**   handle is not 0. cm_* calls check the busy flag again and return CM_ST_BUSY, which these functions pass on as
+**   it is, without reading the message (cclj_machine.h, thread rules).
 */
 #include <stdint.h>
 #include <stdlib.h>
@@ -261,4 +262,15 @@ JNIEXPORT jint JNICALL Java_io_github_mindbound_cclj_natives_NativeMachine_nFree
 {
   (void)env; (void)cls;
   return cm_free(machine_of_handle(h));
+}
+
+/* NO_LUA. NativeMachine.nInterrupt(h, bits): cm_request. The one native method that Java calls while another thread
+** may own the machine: NativeMachine calls it only under its lock while the handle is not 0, so the machine is not
+** freed under it. No JNI call; never blocks. h == 0 does nothing (NativeLibrary links the method that way).
+*/
+JNIEXPORT void JNICALL Java_io_github_mindbound_cclj_natives_NativeMachine_nInterrupt(JNIEnv *env, jclass cls,
+                                                                                      jlong h, jint bits)
+{
+  (void)env; (void)cls;
+  if (h != 0) (void)cm_request(machine_of_handle(h), (uint32_t)bits & CM_RQ_ALL);
 }

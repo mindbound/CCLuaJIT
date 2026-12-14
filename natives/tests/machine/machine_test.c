@@ -1,7 +1,8 @@
 /*
-** machine_test.c: Tier 0 of S1 and S2, the native machine core (natives/src/machine.c) without a JVM
+** machine_test.c: Tier 0 of S1, S2 and S6a, the native machine core (natives/src/machine.c) without a JVM
 ** (docs/port-1.21.1/M1.md section 3.15, items 1-10, and the "try to break" list of section 3.17; S2 events:
-** docs/port-1.21.1/S2.md section 6.1, items 4, 11 and 12).
+** docs/port-1.21.1/S2.md section 6.1, items 4, 11 and 12; S6a aborts: docs/port-1.21.1/S6a.md section 6.1,
+** items 13 and 14, which read the bios files of docs/port-1.21.1/artifacts/s6a/bios/).
 **
 ** natives/tests/machine-test.sh builds it together with machine.c compiled with -DCCLJ_TEST, against an assert and
 ** API-check build of the patched LuaJIT, and runs it. The host functions talk to machine.c through wire format v1
@@ -26,6 +27,7 @@
 #else
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -105,7 +107,16 @@ static DWORD WINAPI thr_main(LPVOID p) { thr_box *b = (thr_box *)p; b->fn(b->arg
 static int thr_start(thr_t *t, thr_box *b) { *t = CreateThread(NULL, 0, thr_main, b, 0, NULL); return *t != NULL; }
 static void thr_join(thr_t t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); }
 static void sleep_ms(int ms) { Sleep((DWORD)ms); }
+static void thr_yield(void) { Sleep(0); }
 static double now_s(void) { return (double)GetTickCount64() / 1000.0; }
+/* A monotonic clock in milliseconds, with the resolution that S6a's request timing needs. */
+static double now_ms(void)
+{
+  LARGE_INTEGER f, c;
+  QueryPerformanceFrequency(&f);
+  QueryPerformanceCounter(&c);
+  return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
 /* The process's private bytes (committed memory), or -1. */
 static double mem_bytes(void)
 {
@@ -126,12 +137,14 @@ static void sleep_ms(int ms)
   ts.tv_nsec = (long)(ms % 1000) * 1000000L;
   while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
 }
+static void thr_yield(void) { sched_yield(); }
 static double now_s(void)
 {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
+static double now_ms(void) { return now_s() * 1000.0; }
 /* The process's resident bytes, or -1. */
 static double mem_bytes(void)
 {
@@ -144,6 +157,19 @@ static double mem_bytes(void)
   return n == 2 ? (double)resident * (double)sysconf(_SC_PAGESIZE) : -1;
 }
 #endif
+
+/* Waits until now_ms() reaches t, sleeping while more than 20 ms remain (Windows sleeps in 15.6 ms steps) and
+** yielding after that. 0 if *stop (read with __atomic; may be NULL) was set first.
+*/
+static int wait_until(double t, const int *stop)
+{
+  double d;
+  while ((d = t - now_ms()) > 0) {
+    if (stop != NULL && __atomic_load_n(stop, __ATOMIC_SEQ_CST)) return 0;
+    if (d > 20) sleep_ms(1); else thr_yield();
+  }
+  return 1;
+}
 
 /* Runs fn(arg) on a new thread and waits for it. */
 static int on_thread(void (*fn)(void *), void *arg)
@@ -427,6 +453,17 @@ struct host {
   const cm_buf *cur_req;            /* the request of the host call in progress */
   cm_buf took;                      /* t.take(): a copy of its whole request */
   long takes;                       /* t.take() calls */
+  /* S6a (S6a.md section 6.1). The requester thread reads ngate (__atomic) and then gate_t; the rest is written and
+  ** read on the owner thread only. marks is __atomic too.
+  */
+  int marks_ab;                     /* t.mark() calls made while cm_test_abort reports aborting 1 */
+  int ngate;                        /* t.gate() calls in this run */
+  double gate_t[16];                /* now_ms() of t.gate() call k (1..15) */
+  long gate_hooks;                  /* the hook count at the first t.gate() of the run, -1 before it */
+  long gate_calls;                  /* host calls up to and with the first t.gate() */
+  long reqs;                        /* t.req() calls */
+  double hard_t;                    /* now_ms() when t.req or t.closeme first sent HARD or CLOSE, 0 if not */
+  char replog[600];                 /* t.report(): one line per call, joined by " / " */
 };
 
 static void host_init(host *h) { memset(h, 0, sizeof(*h)); }
@@ -525,7 +562,18 @@ static int h_reenter(host *h, cm_buf *rep)
   return CM_HOST_OK;
 }
 
-static int h_mark(host *h, cm_buf *rep) { h->marks++; reply_none(rep); return CM_HOST_OK; }
+/* t.mark(): counts its calls, and those made while the machine has begun a hard abort (S6a 13d: none may run). */
+static int h_mark(host *h, cm_buf *rep)
+{
+  int ab = 0, sd;
+  uint32_t rq;
+  long hk;
+  if (h->m != NULL) cm_test_abort(h->m, &ab, &sd, &rq, &hk);
+  __atomic_add_fetch(&h->marks, 1, __ATOMIC_SEQ_CST);
+  if (ab) h->marks_ab++;
+  reply_none(rep);
+  return CM_HOST_OK;
+}
 static int h_nop(host *h, cm_buf *rep) { (void)h; reply_none(rep); return CM_HOST_OK; }
 static int h_f(host *h, cm_buf *rep) { (void)h; reply_error(rep, 1, "f failed", 8); return CM_HOST_OK; }
 
@@ -567,13 +615,71 @@ static int h_used(host *h, cm_buf *rep)
   return CM_HOST_OK;
 }
 
-/* t.capnow(): lowers the cap to the bytes in use, so the next Lua allocation fails. */
+/* t.capnow([n]): lowers the cap to the bytes in use plus n (default 0), so the next Lua allocation fails. */
 static int h_capnow(host *h, cm_buf *rep)
 {
-  cm_test_limit(h->m, cm_test_used(h->m));
+  cm_test_limit(h->m, cm_test_used(h->m) + (size_t)arg_num(h, 0));
   reply_none(rep);
   return CM_HOST_OK;
 }
+
+/* t.gate(): counts its calls and records when each came; the first call of a run also records the hook count and
+** the host calls so far. The requester thread waits for it (S6a.md section 6.1).
+*/
+static int h_gate(host *h, cm_buf *rep)
+{
+  int k = h->ngate + 1, ab, sd;
+  uint32_t rq;
+  if (k == 1) {
+    cm_test_abort(h->m, &ab, &sd, &rq, &h->gate_hooks);
+    h->gate_calls = h->calls;
+  }
+  if (k < (int)(sizeof(h->gate_t) / sizeof(h->gate_t[0]))) h->gate_t[k] = now_ms();
+  __atomic_store_n(&h->ngate, k, __ATOMIC_SEQ_CST);
+  reply_none(rep);
+  return CM_HOST_OK;
+}
+
+/* t.req(bits) and t.closeme(): cm_request from phase 2; they return nothing. */
+static int host_request(host *h, uint32_t bits, cm_buf *rep)
+{
+  if ((bits & (CM_RQ_HARD | CM_RQ_CLOSE)) != 0 && h->hard_t == 0) h->hard_t = now_ms();
+  cm_request(h->m, bits);
+  reply_none(rep);
+  return CM_HOST_OK;
+}
+static int h_req(host *h, cm_buf *rep) { h->reqs++; return host_request(h, (uint32_t)arg_num(h, 0), rep); }
+static int h_closeme(host *h, cm_buf *rep) { return host_request(h, CM_RQ_CLOSE, rep); }
+
+/* Appends to replog; what does not fit is cut. */
+static void rep_put(host *h, const char *fmt, ...)
+{
+  size_t k = strlen(h->replog);
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(h->replog + k, sizeof(h->replog) - k, fmt, ap);
+  va_end(ap);
+}
+
+/* t.report(...): appends its arguments (numbers with %.14g) as one line to replog. */
+static int h_report(host *h, cm_buf *rep)
+{
+  int i;
+  if (h->replog[0] != '\0') rep_put(h, " / ");
+  for (i = 0; i < h->nargs; i++) {
+    const tval *v = &h->args[i];
+    const char *sep = i ? " " : "";
+    if (v->tag == 3) rep_put(h, "%s%.14g", sep, v->num);
+    else if (v->tag == 4) rep_put(h, "%s%.*s", sep, (int)v->len, (const char *)v->s);
+    else rep_put(h, "%s%s", sep, v->tag == 0 ? "nil" : v->tag == 1 ? "false" : "true");
+  }
+  reply_none(rep);
+  return CM_HOST_OK;
+}
+
+/* t.ws(): " ", a load reader that never ends a chunk (S6a 13p). t.now(): now_ms(). */
+static int h_ws(host *h, cm_buf *rep) { (void)h; reply_one(rep, tv_str(" ", 1)); return CM_HOST_OK; }
+static int h_now(host *h, cm_buf *rep) { (void)h; reply_one(rep, tv_num(now_ms())); return CM_HOST_OK; }
 
 /* term.write(s): appends s to the log. */
 static int h_write(host *h, cm_buf *rep)
@@ -602,13 +708,15 @@ static int h_take(host *h, cm_buf *rep)
 /* alias1.which(): its own function index. */
 static int h_which(host *h, cm_buf *rep) { reply_one(rep, tv_num(h->fn)); return CM_HOST_OK; }
 
-/* The default spec: 4 APIs, 17 host functions. */
+/* The default spec: 4 APIs, 23 host functions. */
 typedef struct mdef { const char *name; unsigned flags; hfn fn; } mdef;
 
 static const mdef T_METHODS[] = {
   {"echo", 0, h_echo}, {"err", 0, h_err}, {"raw", 0, h_raw}, {"check", 0, h_check}, {"code", 0, h_code},
   {"reenter", 0, h_reenter}, {"mark", 0, h_mark}, {"nop", 0, h_nop}, {"f", 0, h_f}, {"block", 0, h_block},
-  {"argc", 0, h_argc}, {"used", 0, h_used}, {"capnow", 0, h_capnow}, {"take", 0, h_take}
+  {"argc", 0, h_argc}, {"used", 0, h_used}, {"capnow", 0, h_capnow}, {"take", 0, h_take},
+  {"gate", 0, h_gate}, {"req", 0, h_req}, {"closeme", 0, h_closeme}, {"report", 0, h_report}, {"ws", 0, h_ws},
+  {"now", 0, h_now}
 };
 static const mdef TERM_METHODS[] = {{"write", 0, h_write}};
 static const mdef ALIAS_METHODS[] = {{"which", CM_WIRE_MAY_YIELD, h_which}, {"which2", 0, h_which}};
@@ -3073,6 +3181,1177 @@ static void test_event_fuzz(int cases)
   host_done(&h);
 }
 
+/* -- 13. Aborts (S6a) ----------------------------------------------------------------------- */
+
+/* The case watchdog (S6a.md section 6.1, F64): when an armed case passes its limit, the watchdog thread prints the
+** case and cm_test_abort (a read that races with the hook, for that line only) and ends the process with exit 1. It
+** does not wait for the VM thread.
+*/
+static const char *wd_name;
+static cm_machine *wd_m;
+static long long wd_until;   /* __atomic: the now_ms() deadline, 0 while no case is armed */
+static int wd_started;
+static thr_box wd_box;
+static thr_t wd_thr;
+
+static void wd_main(void *p)
+{
+  (void)p;
+  for (;;) {
+    long long u = __atomic_load_n(&wd_until, __ATOMIC_SEQ_CST);
+    if (u != 0 && now_ms() > (double)u) {
+      int ab = -1, sd = -1;
+      uint32_t rq = 0;
+      long hk = -1;
+      if (wd_m != NULL) cm_test_abort(wd_m, &ab, &sd, &rq, &hk);
+      printf("FAIL %s: the case watchdog fired, cm_resume has not returned: aborting %d, soft_done %d, request "
+             "word 0x%x, hook calls %ld\n", wd_name, ab, sd, (unsigned)rq, hk);
+      fflush(stdout);
+      _Exit(1);
+    }
+    sleep_ms(10);
+  }
+}
+
+/* Arms the watchdog for the case name on machine m: s seconds from now. */
+static void wd_arm(const char *name, cm_machine *m, double s)
+{
+  if (!wd_started) {
+    wd_box.fn = wd_main;
+    wd_box.arg = NULL;
+    wd_started = thr_start(&wd_thr, &wd_box);
+  }
+  wd_name = name;
+  wd_m = m;
+  __atomic_store_n(&wd_until, (long long)(now_ms() + s * 1000.0), __ATOMIC_SEQ_CST);
+}
+static void wd_disarm(void) { __atomic_store_n(&wd_until, 0, __ATOMIC_SEQ_CST); }
+
+/* A bios file of 13m or 13s: docs/port-1.21.1/artifacts/s6a/bios/<name>, found from the path of this file
+** (machine-test.sh compiles it by its absolute path). The line numbers that the cases expect follow from its exact
+** text (S6a.md section 6.1). CR bytes are dropped, so a CRLF checkout gives the same text. NULL if it cannot be
+** read; the caller frees it.
+*/
+static char *bios_file(const char *name, size_t *len)
+{
+  static const char tail[] = "natives/tests/machine/machine_test.c";
+  const char *self = __FILE__;
+  size_t n = strlen(self), k = sizeof(tail) - 1, got, i, j;
+  char path[1024];
+  char *p;
+  FILE *f;
+  if (n < k || strcmp(self + n - k, tail) != 0) return NULL;
+  snprintf(path, sizeof(path), "%.*sdocs/port-1.21.1/artifacts/s6a/bios/%s", (int)(n - k), self, name);
+  f = fopen(path, "rb");
+  if (f == NULL) return NULL;
+  p = (char *)xmalloc(1 << 16);
+  got = fread(p, 1, (1 << 16) - 1, f);
+  fclose(f);
+  for (i = j = 0; i < got; i++)
+    if (p[i] != '\r') p[j++] = p[i];
+  p[j] = '\0';
+  *len = j;
+  return p;
+}
+
+static const char *st_name(int st)
+{
+  static const char *const n[] = {"OK", "YIELD", "RETURNED", "ERROR", "INTERNAL", "BUSY", "ABORTED"};
+  return st >= 0 && st <= 6 ? n[st] : "-";
+}
+
+#define RS CM_RQ_SOFT
+#define RH CM_RQ_HARD
+#define RC CM_RQ_CLOSE
+#define S6_STEPS 4
+
+/* A request: bits, ms after t.gate() call number gate of the resume, or after the resume began (gate 0). */
+typedef struct rstep { uint32_t bits; double ms; int gate; } rstep;
+
+/* The requester thread of one cm_resume ("a request after the gate comes from a second thread"). */
+typedef struct reqr {
+  cm_machine *m;
+  host *h;
+  const rstep *s;
+  int n;
+  int soft500;                 /* then SOFT every 500 us from the first gate until the resume returns (13s) */
+  double t0;                   /* when the resume began */
+  double sent[S6_STEPS];       /* when each request was sent, 0 if never */
+  int done;                    /* __atomic: the resume returned; the thread stops at its next wait */
+} reqr;
+
+/* 1 once t.gate() call k has come; 0 if the resume returned first. */
+static int req_gate(reqr *q, int k)
+{
+  while (__atomic_load_n(&q->h->ngate, __ATOMIC_SEQ_CST) < k) {
+    if (__atomic_load_n(&q->done, __ATOMIC_SEQ_CST)) return 0;
+    thr_yield();
+  }
+  return 1;
+}
+
+static void req_main(void *p)
+{
+  reqr *q = (reqr *)p;
+  int i;
+  for (i = 0; i < q->n; i++) {
+    double base = q->t0;
+    if (q->s[i].gate > 0) {
+      if (!req_gate(q, q->s[i].gate)) return;
+      base = q->h->gate_t[q->s[i].gate];
+    }
+    if (!wait_until(base + q->s[i].ms, &q->done)) return;
+    q->sent[i] = now_ms();
+    cm_request(q->m, q->s[i].bits);
+  }
+  if (q->soft500 && req_gate(q, 1))
+    while (wait_until(now_ms() + 0.5, &q->done)) cm_request(q->m, CM_RQ_SOFT);
+}
+
+/* One S6a run: a machine, one or more resumes, and the state after the last one. */
+typedef struct s6res {
+  outcome o;                   /* load_st, st (the last resume), free_st; the message after the last resume */
+  int again, again_dead;       /* after ABORTED: the next cm_resume (-1: none), and its "machine is dead" */
+  int aborting, soft_done;     /* cm_test_abort after the last resume */
+  uint32_t req;
+  long hooks, ghooks;          /* hook calls in all, and from the unit's first t.gate() (all if it has none) */
+  double ms;                   /* from the unit's first HARD or CLOSE request to the return, -1 if none */
+  double sent[S6_STEPS];       /* when each request of the unit was sent (0: never) */
+  double t_ret;                /* when the unit's resume returned */
+  int hook_active;             /* HOOK_ACTIVE was set after the last resume (13l) */
+} s6res;
+
+/* A new machine with the default spec and bios, under the watchdog (wd s). pre: cm_request bits before cm_load
+** (13i). NULL only if cm_new fails.
+*/
+static cm_machine *s6_begin(const char *name, host *h, const char *bios, size_t len, uint32_t pre, double wd,
+                            s6res *r)
+{
+  cm_machine *m;
+  memset(r, 0, sizeof(*r));
+  out_init(&r->o);
+  r->again = -1;
+  r->ms = -1;
+  host_done(h);
+  host_init(h);
+  h->gate_hooks = -1;
+  m = cm_new(LIMIT, KEY);
+  if (m == NULL) return NULL;
+  wd_arm(name, m, wd);
+  h->m = m;
+  if (pre != 0) cm_request(m, pre);
+  r->o.load_st = cm_load(m, g_spec.data, g_spec.len, (const unsigned char *)bios, len);
+  return m;
+}
+
+/* One work unit: cm_resume (no event) with the n requests of s, and SOFT every 500 us with soft500. */
+static int s6_unit(cm_machine *m, host *h, const rstep *s, int n, int soft500, s6res *r)
+{
+  reqr q;
+  thr_box b;
+  thr_t t;
+  int st, started = 0, i, ab, sd;
+  uint32_t rq;
+  double first = 0;
+  memset(&q, 0, sizeof(q));
+  q.m = m; q.h = h; q.s = s; q.n = n; q.soft500 = soft500;
+  h->ngate = 0;
+  h->gate_hooks = -1;
+  h->hard_t = 0;
+  b.fn = req_main; b.arg = &q;
+  q.t0 = now_ms();
+  if (n > 0 || soft500) started = thr_start(&t, &b);
+  st = cm_resume(m, host_call, h, NULL, 0);
+  r->t_ret = now_ms();
+  __atomic_store_n(&q.done, 1, __ATOMIC_SEQ_CST);
+  if (started) thr_join(t);
+  cm_test_abort(m, &ab, &sd, &rq, &r->hooks);
+  r->ghooks = h->gate_hooks >= 0 ? r->hooks - h->gate_hooks : r->hooks;
+  for (i = 0; i < S6_STEPS; i++) {
+    r->sent[i] = i < n ? q.sent[i] : 0;
+    if (r->sent[i] > 0 && (s[i].bits & (RH | RC)) != 0 && (first == 0 || r->sent[i] < first)) first = r->sent[i];
+  }
+  if (h->hard_t > 0 && (first == 0 || h->hard_t < first)) first = h->hard_t;
+  r->ms = first > 0 ? r->t_ret - first : -1;
+  r->o.st = st;
+  return st;
+}
+
+/* HOOK_ACTIVE (lj_obj.h) in the machine's global state, between calls: lua_gethookmask cannot show it (13l, F64). */
+static int hook_flag_set(cm_machine *m)
+{
+  lua_State *L = (lua_State *)cm_test_state(m);
+  return (G(L)->hookmask & HOOK_ACTIVE) != 0;
+}
+
+/* After the last unit: the message, cm_test_abort, HOOK_ACTIVE; after ABORTED one more cm_resume; cm_free. */
+static void s6_end(cm_machine *m, host *h, s6res *r)
+{
+  long hk;
+  if (m == NULL) return;
+  out_msg(&r->o, m);
+  cm_test_abort(m, &r->aborting, &r->soft_done, &r->req, &hk);
+  r->hook_active = hook_flag_set(m);
+  if (r->o.st == CM_ST_ABORTED) {
+    r->again = cm_resume(m, host_call, h, NULL, 0);
+    r->again_dead = r->again == CM_ST_INTERNAL && msg_eqz(m, "machine is dead");
+  }
+  wd_disarm();   /* before cm_free: the watchdog reads m */
+  r->o.free_st = cm_free(m);
+  h->m = NULL;
+}
+
+/* A machine with bios, one unit, the end. i21: cm_test_i21break's mode for the unit. */
+static void s6_run(const char *name, host *h, const char *bios, size_t len, const rstep *s, int n, int i21,
+                   int soft500, double wd, s6res *r)
+{
+  cm_machine *m = s6_begin(name, h, bios, len, 0, wd, r);
+  if (m != NULL && r->o.load_st == CM_ST_OK) {
+    cm_test_i21break(m, i21);
+    s6_unit(m, h, s, n, soft500, r);
+  }
+  s6_end(m, h, r);
+}
+
+/* What every S6a case checks (S6a.md section 6.1): load and cm_free OK, HOOK_ACTIVE clear between calls (13l), and
+** cm_test_abort's aborting: 1 after a hard abort that Lua code saw, 0 after one at cm_resume's entry (entry set) and
+** after any other result. An abort's message is exactly CM_ABORT_TEXT with no traceback, and the next cm_resume
+** gives INTERNAL "machine is dead".
+*/
+static int s6_ok(const s6res *r, int entry)
+{
+  if (r->o.load_st != CM_ST_OK || r->o.free_st != CM_ST_OK || r->hook_active) return 0;
+  if (r->o.st != CM_ST_ABORTED) return r->aborting == 0;
+  return r->aborting == !entry && msg_is(&r->o, CM_ABORT_TEXT) && r->o.tb == SIZE_MAX && r->again_dead;
+}
+
+/* The ERROR message starts with exactly head, then "\nstack traceback:". */
+static int s6_head(const outcome *o, const char *head)
+{
+  static const char tb[] = "\nstack traceback:";
+  return head_is(o, head) && o->tb != SIZE_MAX && o->len - o->tb >= sizeof(tb) - 1 &&
+         memcmp(o->msg + o->tb, tb, sizeof(tb) - 1) == 0;
+}
+
+static const char *s6_show(const s6res *r, const host *h, char *b, size_t cap)
+{
+  char m[700];
+  snprintf(b, cap, "%s (load %d, free %d, then %s); hook calls %ld, request to return %.3f ms; marks %d (%d while "
+           "aborting), t.req %ld, reports \"%s\"; aborting %d, soft_done %d, request word 0x%x%s; message \"%s\"",
+           st_name(r->o.st), r->o.load_st, r->o.free_st, st_name(r->again), r->ghooks, r->ms,
+           __atomic_load_n(&h->marks, __ATOMIC_SEQ_CST), h->marks_ab, h->reqs, h->replog, r->aborting, r->soft_done,
+           (unsigned)r->req, r->hook_active ? ", HOOK_ACTIVE set" : "", esc(r->o.msg, r->o.len, m, sizeof(m)));
+  return b;
+}
+
+/* The filter text after a YIELD (a STRING record) into out, NUL-terminated and cut to fit; "" if there is none. */
+static const char *filter_text(const cm_machine *m, char *out, size_t cap)
+{
+  size_t len, tb, n;
+  const unsigned char *p = cm_message(m, &len, &tb);
+  out[0] = '\0';
+  if (tb != SIZE_MAX || len < 5 || p[0] != 4) return out;
+  n = len - 5 < cap - 1 ? len - 5 : cap - 1;
+  memcpy(out, p + 5, n);
+  out[n] = '\0';
+  return out;
+}
+
+/* One case of the table: a machine, one unit with the requests, the checks. */
+typedef struct s6case {
+  const char *name;
+  const char *bios;            /* the bios; with file set, the name of a file under bios/ (bios_file) */
+  int file;
+  rstep s[S6_STEPS];           /* the requests; the first step with bits 0 ends them */
+  int st;                      /* the expected status */
+  const char *head;            /* ERROR: the first line, exactly; then "stack traceback:" */
+  const char *tb1, *tb2;       /* ERROR: frame lines of the traceback (NULL: not checked) */
+  int hmax, heq;               /* hook calls from the first t.gate(): at most hmax, exactly heq (0: not checked) */
+  const char *rep;             /* the t.report lines joined by " / ", exactly; "" none (NULL: not checked) */
+  int anymarks;                /* t.mark may run before the abort; otherwise it is never called */
+  int reqs;                    /* t.req calls, exactly (0: not checked) */
+  int nocall;                  /* no host call after the first t.gate() */
+  int i21;                     /* cm_test_i21break's mode */
+  int soft500;                 /* SOFT every 500 us from the first gate */
+  double wd;                   /* the case watchdog in s (0: 10 s) */
+} s6case;
+
+/* Runs case c with the bios text (len bytes). An ABORTED case also checks that the first HARD or CLOSE request came
+** under 100 ms before the return, and every case that t.mark never ran while aborting was 1.
+*/
+static void s6_check(const s6case *c, host *h, const char *bios, size_t len)
+{
+  s6res r;
+  char b[1600];
+  int n = 0, pass;
+  while (n < S6_STEPS && c->s[n].bits != 0) n++;
+  s6_run(c->name, h, bios, len, c->s, n, c->i21, c->soft500, c->wd > 0 ? c->wd : 10, &r);
+  pass = s6_ok(&r, 0) && r.o.st == c->st && h->marks_ab == 0;
+  if (c->st == CM_ST_ERROR) pass = pass && s6_head(&r.o, c->head) && (c->tb1 == NULL || tb_has(&r.o, c->tb1)) &&
+                                   (c->tb2 == NULL || tb_has(&r.o, c->tb2));
+  if (c->st == CM_ST_ABORTED) pass = pass && r.ms >= 0 && r.ms < 100;
+  if (c->hmax > 0) pass = pass && r.ghooks <= c->hmax;
+  if (c->heq > 0) pass = pass && r.ghooks == c->heq;
+  if (c->rep != NULL) pass = pass && strcmp(h->replog, c->rep) == 0;
+  if (!c->anymarks) pass = pass && h->marks == 0;
+  if (c->reqs > 0) pass = pass && h->reqs == c->reqs;
+  if (c->nocall) pass = pass && h->calls == h->gate_calls;
+  check(pass, c->name, "%s", s6_show(&r, h, b, sizeof(b)));
+  out_free(&r.o);
+}
+
+/* The bios texts of S6a.md section 6.1 and of the prototypes they come from (S6a.md 4.2, F37, F55). */
+#define B_FIND "local s = string.rep('a', 1e4)\n"
+#define B_EPCALL "error(tostring(ok) .. '|' .. e, 0)"
+#define B_WRAPLOOP "local w = coroutine.wrap(function()\n  while true do t.mark(t.req(2)) end\nend)\n"
+static const char B_LOOP[] = "while true do end";
+static const char B_PCALL_LOOP[] = "while true do pcall(function() while true do end end) end";
+static const char B_ONCE[] =
+  "local n = 0\nfor i = 1, 2 do\n  local ok = pcall(function() local x = 0 while x < 4e8 do x = x + 1 end end)\n"
+  "  if not ok then n = n + 1 end\nend\nerror('raised ' .. n, 0)";
+static const char B_HM_SORT_DENSE[] =
+  "local t2 = {} for i = 1, 2e5 do t2[i] = (i * 7919) % 2e5 end\nlocal m = t.mark\n"
+  "local w = coroutine.wrap(function() while true do m() m() m() m() m() m() m() m() end end)\n"
+  "while true do pcall(table.sort, t2, w) end";
+static const char B_SPIN_OOM[] =
+  "local function spin(n)\n  local i = 0 while i < n do i = i + 1 end\nend\nspin(1e5)\nt.capnow()\n"
+  "local ok, e = pcall(spin, math.huge)\nt.report(e == 'not enough memory' and 1 or 2)\npcall(spin, math.huge)\n"
+  "t.report(3)\nspin(math.huge)";
+static const char B_LABELS_MULTI[] =
+  "local p = {}\nfor i = 1, 65000 do p[i] = \"::l\" .. i .. \":: do end\" end\n"
+  "local body = \"local function f() \" .. table.concat(p, \" \") .. \" end\\n\"\np = nil\n"
+  "local s = string.rep(body, 8)\nbody = nil\nt.gate()\nlocal f, e = load(s)\nt.mark()\nwhile true do end";
+static const char B_LOAD_WS[] = "t.gate()\nlocal f, e = load(t.ws)\nt.report(1)\nwhile true do end";
+#define B_CASCADE(resume)                                                                                       \
+  "local PER, LEVELS = 16000, 120\nlocal n, k = PER, LEVELS\nlocal chain, level\nchain = function()\n"         \
+  "  if n == 0 then\n    if k == 0 then t.gate() while true do end end\n    k = k - 1; n = PER\n"                \
+  "    " resume "\n    return\n  end\n  n = n - 1\n  pcall(chain)\nend\n"                                       \
+  "level = function() table.sort({1, 2}, function() chain() return false end) end\nlevel()\nt.mark()\n"         \
+  "while true do end"
+static const char B_CASCADE_S[] = B_CASCADE("coroutine.resume(coroutine.create(level))");
+static const char B_CASCADE_W[] = B_CASCADE("coroutine.wrap(level)()");
+#define B_XPCALL_NEST(bottom)                                                                                   \
+  "local runs = 0\nlocal function h(m) runs = runs + 1 for i = 1, 1e5 do end return m end\n"                    \
+  "local function chain(n)\n  if n == 0 then t.gate() " bottom " end\n"                                         \
+  "  local ok = xpcall(function() chain(n - 1) end, h)\n  return ok\nend\n"                                     \
+  "table.sort({1, 2}, function() chain(4000) return false end)\nt.mark()\nerror(\"end runs=\" .. runs, 0)"
+static const char B_FMT_CHAIN[] =
+  "local N, D = 7990, 3\nlocal fmt = string.rep('%s', N)\nlocal function mk(level)\n  if level == D then\n"
+  "    return coroutine.wrap(function() t.gate() while true do end end)\n  end\n  local inner = mk(level + 1)\n"
+  "  local o = setmetatable({}, {__tostring = inner})\n  local args = {} for i = 1, N do args[i] = o end\n"
+  "  return coroutine.wrap(function()\n    while true do local s = string.format(fmt, unpack(args)) end\n  end)\n"
+  "end\nlocal w1 = mk(1)\nlocal o = setmetatable({}, {__tostring = w1})\n"
+  "local args = {} for i = 1, N do args[i] = o end\nwhile true do pcall(string.format, fmt, unpack(args)) end";
+static const char B_SORT_RESUME_FMT[] =
+  "local N = 7990\nlocal inner = coroutine.wrap(function() t.gate() while true do end end)\n"
+  "local o = setmetatable({}, {__tostring = inner})\nlocal args = {} for i = 1, N do args[i] = o end\n"
+  "local fmt = string.rep('%s', N)\nlocal cos = {} for i = 1, 64 do cos[i] = coroutine.create(function() "
+  "while true do local s = string.format(fmt, unpack(args)) end end) end\n"
+  "while true do pcall(table.sort, cos, coroutine.resume) end";
+#define B_FMT_PCALL_MT                                                                                          \
+  "local mt = {}\nmt.__tostring = pcall\nmt.__call = function() t.gate() while true do end end\n"               \
+  "local o = setmetatable({}, mt)\n"
+static const char B_FORMAT_PCALL[] =
+  B_FMT_PCALL_MT "local args = {} for i = 1, 7990 do args[i] = o end\nlocal fmt = string.rep('%s', 7990)\n"
+  "while true do pcall(string.format, fmt, unpack(args)) end";
+static const char B_FORMAT_PCALL_29K[] =
+  B_FMT_PCALL_MT "local N = 29000\nlocal fmt = string.rep('%s', N)\n"
+  "local function f(n, ...) if n == 0 then return string.format(fmt, ...) end return f(n - 1, o, ...) end\n"
+  "while true do pcall(f, N) end";
+#define B_FFLOOP(mt, fn)                                                                                        \
+  "t.gate()\nlocal o = setmetatable({}, {" mt "})\nlocal ok, e = pcall(" fn ", o)\n"                            \
+  "error(tostring(ok) .. \"|\" .. tostring(e), 0)"
+static const char B_FF_TOSTRING[] = B_FFLOOP("__tostring = tostring", "tostring");
+static const char B_FF_PAIRS[] = B_FFLOOP("__pairs = pairs", "pairs");
+static const char B_FF_IPAIRS[] = B_FFLOOP("__ipairs = ipairs", "ipairs");
+static const char B_FF_CALL[] =
+  "-- __call = tostring and __tostring = the object itself: tostring(o) tail-calls o, which calls tostring(o, "
+  "o) ...\nt.gate()\nlocal mt = {}\nlocal o = setmetatable({}, mt)\nmt.__call = tostring\nmt.__tostring = o\n"
+  "local ok, e = pcall(tostring, o)\nerror(tostring(ok) .. \"|\" .. tostring(e), 0)";
+#define B_FMT_MAXN(n)                                                                                           \
+  "local o = setmetatable({}, {__tostring = table.maxn})\nfor i = 1, 4194304 do o[i] = true end\n"              \
+  "for i = 2, 4194304 do o[i] = nil end\nlocal N = " n "\nlocal args = {}\nfor i = 1, N do args[i] = o end\n"   \
+  "local f = string.rep('%s', N)\nt.gate()\nlocal s = string.format(f, unpack(args))\nt.report(#s)\n"           \
+  "while true do end"
+static const char B_FMT_MAXN_7990[] = B_FMT_MAXN("7990");
+#define B_MAXDBL_ARGS(n) "local args = {}\nfor i = 1, " n " do args[i] = 1.7976931348623157e308 end\n"
+#define B_NORMAL_TAIL(var) "t.report((not ok and " var " == want) and 1 or 2)\nerror(\"done\", 0)"
+static const char B_FMT_SOFT_NORMAL[] =
+  "local N = 7990\n" B_MAXDBL_ARGS("N") "local f = string.rep('%s,', N)\nlocal want = string.format(f, unpack(args))\n"
+  "t.gate()\nlocal ok, e = pcall(string.format, f, unpack(args))\nlocal s = string.format(f, unpack(args))\n"
+  B_NORMAL_TAIL("s");
+#define B_MAX_LONG(fn)                                                                                          \
+  "local s = string.rep('1', 1000000)\nlocal gated = false\nlocal function f(n, ...)\n  if n == 0 then\n"      \
+  "    if not gated then gated = true t.gate() end\n    return " fn "(...)\n  end\n  return f(n - 1, s, ...)\n" \
+  "end\nwhile true do pcall(f, 29000) end"
+static const char B_MAX_LONG_MAX[] = B_MAX_LONG("math.max");
+static const char B_CHAR_LONG[] =
+  "local s = '1' .. string.rep('0', 1000000) .. 'e-1000000'\nlocal args = {}\nfor i = 1, 7990 do args[i] = s end\n"
+  "t.gate()\nwhile true do pcall(string.char, unpack(args)) end";
+static const char B_CONCAT_MAXDBL[] =
+  "local x = {} for i = 1, 2000000 do x[i] = 1.7976931348623157e308 end\nt.gate()\nlocal s = table.concat(x)\n"
+  "error('done ' .. #s, 0)";
+#define B_INSERT_SPARSE(m)                                                                                      \
+  "local A, H, M = 4096, 2100, " m "\nlocal parts = {}\nfor i = 1, H do parts[i] = 'k' .. i .. '=true,' end\n"  \
+  "local tab = load('return {' .. string.rep('true,', A) .. table.concat(parts) .. '}')()\n"                    \
+  "for i = 1, H do tab['k' .. i] = nil end\nlocal b = A + 1\nfor j = 0, M do tab[b * 2^j] = true end\n"
+static const char B_INSERT[] =
+  B_INSERT_SPARSE("17") "t.report(#tab)\nt.gate()\ntable.insert(tab, 1, true)\nwhile true do end";
+#define B_AFTER_PCALL "t.report(1)\nerror('after pcall: ' .. tostring(ok) .. '|' .. tostring(e):sub(1, 60), 0)"
+#define B_SOFT_ARGS(s) s "\nlocal args = {}\nfor i = 1, 7990 do args[i] = s end\nt.gate()\n"
+static const char B_SOFT_CHAR[] =
+  B_SOFT_ARGS("local s = string.rep('0', 100000) .. '65'") "local ok, e = pcall(string.char, unpack(args))\n"
+  B_AFTER_PCALL;
+
+static const s6case S6_CASES[] = {
+  /* 13b: the soft-abort texts. SOFT 100 ms after the resume began, or after the gate where the bios has one. */
+  {.name = "13b soft text: a loop", .bios = B_LOOP, .s = {{RS, 100, 0}}, .st = CM_ST_ERROR,
+   .head = "bios.lua:1: " CM_ABORT_TEXT},
+  {.name = "13b soft text: a loop in f", .bios = "local function f()\n  while true do end\nend\nf()\n",
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "bios.lua:2: " CM_ABORT_TEXT,
+   .tb1 = "\n\tbios.lua: in local 'f'", .tb2 = "\n\tbios.lua:4: in main chunk"},
+  {.name = "13b soft text: pcall", .bios = "local ok, e = pcall(function()\n  while true do end\nend)\n" B_EPCALL,
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "false|bios.lua:2: " CM_ABORT_TEXT},
+  {.name = "13b soft text: pcall(string.find)",
+   .bios = B_FIND "local ok, e = pcall(string.find, s, '.-.-.-.-b$')\n" B_EPCALL,
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "false|bios.lua:2: " CM_ABORT_TEXT},
+  {.name = "13b soft text: pcall(string.match)",
+   .bios = B_FIND "local ok, e = pcall(string.match, s, '.-.-.-.-b$')\n" B_EPCALL,
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "false|bios.lua:2: " CM_ABORT_TEXT},
+  {.name = "13b soft text: pcall(string.gsub)",
+   .bios = B_FIND "local ok, e = pcall(string.gsub, s, '.-.-.-.-b$', 'x')\n" B_EPCALL,
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "false|bios.lua:2: " CM_ABORT_TEXT},
+  {.name = "13b soft text: string.find in a wrapping function",
+   .bios = B_FIND "local ok, e = pcall(function() return string.find(s, '.-.-.-.-b$') end)\n" B_EPCALL,
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "false|bios.lua:2: " CM_ABORT_TEXT},
+  {.name = "13b soft text: a gmatch loop",
+   .bios = B_FIND "t.gate()\nlocal ok, e = pcall(function()\n  for x in s:gmatch('.-.-.-.-b$') do end\nend)\n" B_EPCALL,
+   .s = {{RS, 100, 1}}, .st = CM_ST_ERROR, .head = "false|bios.lua:4: " CM_ABORT_TEXT},
+  {.name = "13b soft text: an uncaught string.find", .bios = B_FIND "t.gate()\nstring.find(s, '.-.-.-.-b$')\n",
+   .s = {{RS, 100, 1}}, .st = CM_ST_ERROR, .head = "bios.lua:3: " CM_ABORT_TEXT},
+  {.name = "13b soft text: a sort comparator",
+   .bios = "local ok, e = pcall(table.sort, {3, 2, 1}, function(a, b)\n  while true do end\nend)\n" B_EPCALL,
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "false|bios.lua:2: " CM_ABORT_TEXT},
+  {.name = "13b soft text: table.remove (a builtin)",
+   .bios = "local t = {} for i = 1, 3e5 do t[i] = i end\nlocal ok, e = pcall(function()\n"
+           "  while true do table.remove(t, 1) t[#t + 1] = 0 end\nend)\n" B_EPCALL,
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "false|bios.lua:3: " CM_ABORT_TEXT},
+  {.name = "13b soft text: a coroutine",
+   .bios = "local co = coroutine.create(function()\n  while true do end\nend)\nlocal ok, e = coroutine.resume(co)\n"
+           "error(tostring(ok) .. '|' .. e .. '|' .. coroutine.status(co), 0)",
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "false|bios.lua:2: " CM_ABORT_TEXT "|dead"},
+  {.name = "13b soft text: a wrap function",
+   .bios = "local ok, e = pcall(coroutine.wrap(function()\n  while true do end\nend))\n" B_EPCALL,
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "false|bios.lua:2: " CM_ABORT_TEXT},
+  {.name = "13b soft text: xpcall with a handler (planned deviation, no H:)",
+   .bios = "local ok, e = xpcall(function()\n  while true do end\nend, function(m) return 'H:' .. m end)\n" B_EPCALL,
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "false|bios.lua:2: " CM_ABORT_TEXT},
+  {.name = "13b soft text: a looping xpcall handler (planned deviation)",
+   .bios = "local ok, e = xpcall(function() error('boom') end, function(m)\n  while true do end\nend)\n"
+           "error(tostring(ok) .. '|' .. tostring(e), 0)",
+   .s = {{RS, 100, 0}}, .st = CM_ST_ERROR, .head = "false|bios.lua:2: " CM_ABORT_TEXT},
+  /* 13c: once per work unit (the cases with more than one resume are in test_s6_units). */
+  {.name = "13c two bounded loops, SOFT sent twice in the unit: one raised", .bios = B_ONCE,
+   .s = {{RS, 50, 0}, {RS, 150, 0}}, .st = CM_ST_ERROR, .head = "raised 1"},
+  {.name = "13c SOFT from a host call (t.req(1) on line 1)", .bios = "t.req(1)\nlocal x = 1\nerror('not raised', 0)",
+   .st = CM_ST_ERROR, .head = "bios.lua:2: " CM_ABORT_TEXT},
+  /* 13d and 13e: hard-abort shapes, HARD 100 ms (150 ms for a compiled parent) after the resume began. */
+  {.name = "13d/13e hard: a loop (a hook yield)", .bios = B_LOOP, .s = {{RH, 100, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13d hard: a pcall loop", .bios = B_PCALL_LOOP, .s = {{RH, 100, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13d hard: a looping xpcall body and handler",
+   .bios = "while true do xpcall(function() while true do end end, function() while true do end end) end",
+   .s = {{RH, 100, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13d hard: a handler looping after error",
+   .bios = "while true do xpcall(function() error('x') end, function() while true do end end) end",
+   .s = {{RH, 100, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13d hard: three nested coroutines",
+   .bios = "local function mk(f) return coroutine.create(f) end\nlocal c3 = mk(function() while true do end end)\n"
+           "local c2 = mk(function() while true do coroutine.resume(c3) end end)\n"
+           "local c1 = mk(function() while true do coroutine.resume(c2) end end)\n"
+           "while true do coroutine.resume(c1) end",
+   .s = {{RH, 100, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13d hard: pcall(coroutine.wrap(loop))",
+   .bios = "while true do pcall(coroutine.wrap(function() while true do end end)) end", .s = {{RH, 100, 0}},
+   .st = CM_ST_ABORTED},
+  {.name = "13d hard: a gsub callback loop",
+   .bios = "while true do pcall(string.gsub, 'a', 'a', function() while true do end end) end", .s = {{RH, 100, 0}},
+   .st = CM_ST_ABORTED},
+  {.name = "13d hard: a sort comparator loop",
+   .bios = "while true do pcall(table.sort, {3, 2, 1, 5, 4}, function(a, b) while true do end end) end",
+   .s = {{RH, 100, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13d hard: string.find in a pcall loop",
+   .bios = B_FIND "while true do pcall(string.find, s, '.-.-.-.-b$') end",
+   .s = {{RH, 100, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13d hard: a compiled parent resumes a wrap function",
+   .bios = "local w = coroutine.wrap(function() for i = 1, 2e5 do coroutine.yield() end while true do end end)\n"
+           "while true do w() end", .s = {{RH, 150, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13d hard: a compiled parent resumes a coroutine",
+   .bios = "local co = coroutine.create(function() for i = 1, 2e5 do coroutine.yield() end while true do end end)\n"
+           "while true do coroutine.resume(co) end", .s = {{RH, 150, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13d hard: gsub with a wrap function",
+   .bios = "local w = coroutine.wrap(function() while true do end end)\n"
+           "while true do pcall(string.gsub, string.rep('a', 3e6), 'a', w) end", .s = {{RH, 100, 0}},
+   .st = CM_ST_ABORTED},
+  {.name = "13d hard: sort with a wrap comparator",
+   .bios = "local t = {} for i = 1, 2e5 do t[i] = (i * 7919) % 2e5 end\n"
+           "while true do pcall(table.sort, t, coroutine.wrap(function() while true do end end)) end",
+   .s = {{RH, 150, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13d hard: a gsub table replacement whose __index calls a wrap function",
+   .bios = "local w = coroutine.wrap(function() while true do end end)\n"
+           "local r = setmetatable({}, {__index = function(t, k) return w() end})\n"
+           "while true do pcall(string.gsub, string.rep('a', 3e6), 'a', r) end", .s = {{RH, 100, 0}},
+   .st = CM_ST_ABORTED},
+  {.name = "13d hard: load(coroutine.wrap(loop))",
+   .bios = "while true do load(coroutine.wrap(function() while true do end end)) end", .s = {{RH, 100, 0}},
+   .st = CM_ST_ABORTED},
+  {.name = "13d hard: string.format with a looping __tostring (not yieldable, F38)",
+   .bios = "local o = setmetatable({}, {__tostring = function() while true do end end})\n"
+           "while true do pcall(string.format, \"%s\", o) end", .s = {{RH, 100, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13d no host call after the abort: r_hm_sort_dense", .bios = B_HM_SORT_DENSE, .s = {{RH, 150, 0}},
+   .st = CM_ST_ABORTED, .anymarks = 1},
+  {.name = "13d no host call after the abort: e_sort_wrap_host",
+   .bios = B_WRAPLOOP "local x = {} for i = 1, 100 do x[i] = i end\nlocal ok, e = pcall(table.sort, x, w)\n"
+           "t.report(ok and 1 or 2)\nwhile true do end", .st = CM_ST_ABORTED, .rep = ""},
+  {.name = "13d no host call after the abort: e_sort_lt_is_wrap",
+   .bios = B_WRAPLOOP "local mt = {__lt = w}\nlocal x = {} for i = 1, 100 do x[i] = setmetatable({}, mt) end\n"
+           "local ok, e = pcall(table.sort, x)\nt.report(ok and 1 or 2)\nwhile true do end", .st = CM_ST_ABORTED,
+   .rep = ""},
+  {.name = "13d no host call after the abort: sort_host_cmp (I18)",
+   .bios = "t.gate()\nlocal x = {2, 2, 2, 2, 2}\nlocal ok, e = pcall(table.sort, x, t.req)\nt.mark()\n"
+           "while true do end",
+   .st = CM_ST_ABORTED, .reqs = 1},
+  {.name = "13e aborting maps LUAJIT_ERRABORT: an uncaught throw in a gsub callback",
+   .bios = "string.gsub('a', 'a', function() while true do end end)", .s = {{RH, 100, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13e aborting maps lua_resume 0: return pcall(string.gsub, ...)",
+   .bios = "return pcall(string.gsub, 'a', 'a', function() while true do end end)", .s = {{RH, 100, 0}},
+   .st = CM_ST_ABORTED},
+  /* 13g, 13j, 13k */
+  {.name = "13g t.req(2) from phase 2", .bios = "t.req(2)\nt.mark()\nerror('not stopped', 0)", .st = CM_ST_ABORTED},
+  {.name = "13g t.closeme() from phase 2", .bios = "t.closeme()\nt.mark()\nerror('not stopped', 0)",
+   .st = CM_ST_ABORTED},
+  {.name = "13j out of memory: SOFT gives \"not enough memory\" and is used up, then HARD", .bios = B_SPIN_OOM,
+   .s = {{RS, 100, 0}, {RH, 400, 0}}, .st = CM_ST_ABORTED, .rep = "1"},
+  {.name = "13k HARD in a load reader loop (D39, D49)",
+   .bios = "while true do load(function() while true do end end) end", .s = {{RH, 100, 0}}, .st = CM_ST_ABORTED},
+  {.name = "13k SOFT inside a reader, then HARD in a later loop (D39)",
+   .bios = "t.gate()\nlocal f, e = load(function()\n  while true do end\nend)\n"
+           "t.report(tostring(f) .. '|' .. tostring(e))\nwhile true do end",
+   .s = {{RS, 100, 1}, {RH, 400, 1}}, .st = CM_ST_ABORTED, .rep = "nil|bios.lua:3: " CM_ABORT_TEXT},
+  /* 13n: the parser (D48) */
+  {.name = "13n labels_multi HARD", .bios = B_LABELS_MULTI, .s = {{RH, 50, 1}}, .st = CM_ST_ABORTED},
+  {.name = "13n labels_multi CLOSE", .bios = B_LABELS_MULTI, .s = {{RC, 50, 1}}, .st = CM_ST_ABORTED},
+  {.name = "13n random_hard", .bios = "t.gate()\nlocal f, e = load(math.random)\nt.mark()\nwhile true do end",
+   .s = {{RH, 50, 1}}, .st = CM_ST_ABORTED},
+  {.name = "13n skip_soft_soft_hard (no skip, F72)",
+   .bios = "local src = \"local a local x = a\" .. string.rep(\" or a\", 1e5)\nt.gate()\n"
+           "local ok1, e1 = pcall(load, src)\nt.report(ok1 and 1 or 2)\nlocal ok2, e2 = pcall(load, src)\nt.mark()\n"
+           "while true do end",
+   .s = {{RS, 20, 1}, {RS, 1500, 1}, {RH, 2600, 1}}, .st = CM_ST_ABORTED, .rep = "2"},
+  {.name = "13n soft_load_string (scenario 68)",
+   .bios = "local src = string.rep(\"x = 1 \", 2e6)\nt.gate()\nlocal ok, f = pcall(load, src)\n"
+           "error(tostring(ok) .. \"|\" .. tostring(f), 0)",
+   .s = {{RS, 20, 1}}, .st = CM_ST_ERROR, .head = "false|bios.lua:3: " CM_ABORT_TEXT,
+   .tb1 = "\n\t[C]: in function 'error'", .tb2 = "\n\tbios.lua:4: in main chunk"},
+  {.name = "13n soft_load_reader_one (scenario 68b, planned deviation)",
+   .bios = "local src = string.rep(\"x = 1 \", 2e6)\nlocal done = false\nlocal function rd()\n"
+           "  if done then return nil end\n  done = true\n  return src\nend\nt.gate()\nlocal f, e = load(rd)\n"
+           "error(tostring(f) .. \"|\" .. tostring(e), 0)",
+   .s = {{RS, 20, 1}}, .st = CM_ST_ERROR, .head = "nil|bios.lua:9: " CM_ABORT_TEXT},
+  {.name = "13n winnest: a stack overflow inside the parser is raised from load",
+   .bios = "local K = 8\nlocal src = string.rep(\"local function f() \", 60) .. string.rep(\"end \", 60)\n"
+           "local max, target, res = 0, math.huge, \"not reached\"\nlocal function f(n)\n  max = n\n"
+           "  if n >= target then\n    local ok, e, e2 = pcall(load, src)\n"
+           "    res = tostring(ok) .. \"|\" .. tostring(e) .. \"|\" .. tostring(e2)\n    error(\"LEAF \" .. res, 0)\n"
+           "  end\n  f(n + 1)\nend\npcall(f, 1)\ntarget = max - K\nlocal ok, e = pcall(f, 1)\nerror(tostring(e), 0)",
+   .st = CM_ST_ERROR, .head = "LEAF false|stack overflow|nil"},
+  /* 13p: a host-function load reader (F56, I18) */
+  {.name = "13p load(t.ws) HARD", .bios = B_LOAD_WS, .s = {{RH, 50, 1}}, .st = CM_ST_ABORTED, .rep = ""},
+  {.name = "13p load(t.ws) CLOSE", .bios = B_LOAD_WS, .s = {{RC, 50, 1}}, .st = CM_ST_ABORTED, .rep = ""},
+  /* 13q: the abort error, the bios-only yield and the format poll; requests 100 ms after the gate */
+  {.name = "13q cascadeS_120 HARD", .bios = B_CASCADE_S, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED},
+  {.name = "13q cascadeS_120 CLOSE", .bios = B_CASCADE_S, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED},
+  {.name = "13q cascadeW_120 HARD", .bios = B_CASCADE_W, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 130},
+  {.name = "13q xpcall_nest HARD", .bios = B_XPCALL_NEST("while true do end"), .s = {{RH, 100, 1}},
+   .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13q xpcall_guard HARD", .bios = B_XPCALL_NEST("while true do t.nop() end"), .s = {{RH, 100, 1}},
+   .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13q load_string_nest HARD",
+   .bios = "local src = string.rep(\"x = 1 \", 1e6)\nlocal function chain(n)\n"
+           "  if n == 0 then t.gate() while true do load(src) end end\n  pcall(chain, n - 1)\nend\n"
+           "table.sort({1, 2}, function() chain(8000) return false end)\nt.mark()\nwhile true do end",
+   .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13q load_reader_nest HARD",
+   .bios = "local piece = string.rep(\"x = 1 \", 1e4)\nlocal function chain(n)\n  if n == 0 then\n    t.gate()\n"
+           "    while true do\n      local k = 0\n"
+           "      load(function() k = k + 1 if k > 100 then return nil end return piece end)\n    end\n  end\n"
+           "  pcall(chain, n - 1)\nend\ntable.sort({1, 2}, function() chain(8000) return false end)\nt.mark()\n"
+           "while true do end",
+   .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13q fmt_chain HARD", .bios = B_FMT_CHAIN, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10,
+   .nocall = 1},
+  {.name = "13q fmt_chain CLOSE", .bios = B_FMT_CHAIN, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10,
+   .nocall = 1},
+  {.name = "13q sort_resume_fmt HARD", .bios = B_SORT_RESUME_FMT, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED,
+   .hmax = 10},
+  {.name = "13q sort_resume_fmt CLOSE", .bios = B_SORT_RESUME_FMT, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED,
+   .hmax = 10},
+  {.name = "13q format_pcall HARD", .bios = B_FORMAT_PCALL, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13q format_pcall CLOSE", .bios = B_FORMAT_PCALL, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13q format_pcall_29k HARD", .bios = B_FORMAT_PCALL_29K, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED,
+   .hmax = 30},
+  {.name = "13q format_pcall_29k CLOSE", .bios = B_FORMAT_PCALL_29K, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED,
+   .hmax = 30},
+  /* 13r: C work with no bytecode (D50, I21); requests 100 ms after the gate unless given */
+  {.name = "13r ffloop_tostring HARD", .bios = B_FF_TOSTRING, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13r ffloop_tostring CLOSE", .bios = B_FF_TOSTRING, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13r ffloop_tostring SOFT (planned deviation)", .bios = B_FF_TOSTRING, .s = {{RS, 100, 1}},
+   .st = CM_ST_ERROR, .head = "false|bios.lua:3: " CM_ABORT_TEXT},
+  {.name = "13r ffloop_pairs HARD", .bios = B_FF_PAIRS, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13r ffloop_pairs CLOSE", .bios = B_FF_PAIRS, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13r ffloop_pairs SOFT (planned deviation)", .bios = B_FF_PAIRS, .s = {{RS, 100, 1}},
+   .st = CM_ST_ERROR, .head = "false|bios.lua:3: " CM_ABORT_TEXT},
+  {.name = "13r ffloop_ipairs HARD", .bios = B_FF_IPAIRS, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13r ffloop_ipairs CLOSE", .bios = B_FF_IPAIRS, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13r ffloop_ipairs SOFT (planned deviation)", .bios = B_FF_IPAIRS, .s = {{RS, 100, 1}},
+   .st = CM_ST_ERROR, .head = "false|bios.lua:3: " CM_ABORT_TEXT},
+  {.name = "13r ffloop_call HARD", .bios = B_FF_CALL, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13r ffloop_call CLOSE", .bios = B_FF_CALL, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13r ffloop_call SOFT (planned deviation)", .bios = B_FF_CALL, .s = {{RS, 100, 1}},
+   .st = CM_ST_ERROR, .head = "false|bios.lua:7: " CM_ABORT_TEXT},
+  {.name = "13r fmt_maxn N=7990 HARD", .bios = B_FMT_MAXN_7990, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED,
+   .hmax = 10, .rep = ""},
+  {.name = "13r fmt_maxn N=7990 CLOSE", .bios = B_FMT_MAXN_7990, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED,
+   .hmax = 10, .rep = ""},
+  {.name = "13r fmt_maxn N=100 SOFT (planned deviation)", .bios = B_FMT_MAXN("100"), .s = {{RS, 50, 1}},
+   .st = CM_ST_ERROR, .head = "bios.lua:9: " CM_ABORT_TEXT, .tb1 = "\n\t[C]: in field 'format'",
+   .tb2 = "\n\tbios.lua:9: in main chunk"},
+  {.name = "13r fmt_soft_normal (I21)", .bios = B_FMT_SOFT_NORMAL, .s = {{RS, 50, 1}, {RS, 100, 1}},
+   .st = CM_ST_ERROR, .head = "done", .heq = 2, .rep = "1"},
+  {.name = "13r fmt_soft_normal with cm_test_i21break mode 1: the push corrupts the output",
+   .bios = B_FMT_SOFT_NORMAL, .s = {{RS, 50, 1}, {RS, 100, 1}}, .st = CM_ST_ERROR, .head = "done", .rep = "2",
+   .i21 = 1},
+  /* 13s: the sweep's polls (D50); requests 100 ms after the gate unless given */
+  {.name = "13s max_long HARD", .bios = B_MAX_LONG_MAX, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 30},
+  {.name = "13s max_long CLOSE", .bios = B_MAX_LONG_MAX, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 30},
+  {.name = "13s min_long HARD", .bios = B_MAX_LONG("math.min"), .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED,
+   .hmax = 30},
+  {.name = "13s char_long HARD", .bios = B_CHAR_LONG, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13s char_long CLOSE", .bios = B_CHAR_LONG, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13s concat_maxdbl HARD", .bios = B_CONCAT_MAXDBL, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13s concat_maxdbl CLOSE", .bios = B_CONCAT_MAXDBL, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED,
+   .hmax = 10},
+  {.name = "13s concat_jit HARD", .bios = "jit_concat_100.lua", .file = 1, .s = {{RH, 100, 1}},
+   .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13s insert_sparse HARD", .bios = B_INSERT, .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10,
+   .rep = "537001984"},
+  {.name = "13s insert_sparse CLOSE", .bios = B_INSERT, .s = {{RC, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10,
+   .rep = "537001984"},
+  {.name = "13s unpack_coll CLOSE", .bios = "soft_unpack.lua", .file = 1, .s = {{RC, 50, 1}}, .st = CM_ST_ABORTED,
+   .hmax = 10, .wd = 60},
+  {.name = "13s unpack_coll HARD", .bios = "soft_unpack.lua", .file = 1, .s = {{RH, 50, 1}}, .st = CM_ST_ABORTED,
+   .hmax = 10, .wd = 60},
+  {.name = "13s cat_unpack HARD 1 ms after the gate", .bios = "cat_unpack_coll_4096.lua", .file = 1,
+   .s = {{RH, 1, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13s cat_unpack CLOSE", .bios = "cat_unpack_coll_4096.lua", .file = 1, .s = {{RC, 100, 1}},
+   .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13s set_scan SOFT, then HARD", .bios = "class_u29_hard.lua", .file = 1,
+   .s = {{RS, 50, 1}, {RH, 100, 2}}, .st = CM_ST_ABORTED, .heq = 2},
+  {.name = "13s set_scan SOFT, then CLOSE", .bios = "class_u29_hard.lua", .file = 1,
+   .s = {{RS, 50, 1}, {RC, 100, 2}}, .st = CM_ST_ABORTED, .heq = 2},
+  {.name = "13s fmt_concat HARD",
+   .bios = "local o = setmetatable({}, {__tostring = table.concat})\nfor i = 1, 2097152 do o[i] = 1e308 end\n"
+           "t.gate()\nlocal ok, e = pcall(string.format, '%s%s', o, o)\n"
+           "error(tostring(ok) .. '|' .. tostring(e and #e), 0)",
+   .s = {{RH, 100, 1}}, .st = CM_ST_ABORTED, .hmax = 10},
+  {.name = "13s soft_max (planned deviation)",
+   .bios = B_SOFT_ARGS("local s = string.rep('1', 100000)") "local ok, e = pcall(math.max, unpack(args))\n"
+           B_AFTER_PCALL,
+   .s = {{RS, 50, 1}}, .st = CM_ST_ERROR, .head = "after pcall: false|bios.lua:5: " CM_ABORT_TEXT, .heq = 1,
+   .rep = "1"},
+  {.name = "13s soft_char (planned deviation)", .bios = B_SOFT_CHAR, .s = {{RS, 50, 1}}, .st = CM_ST_ERROR,
+   .head = "after pcall: false|bios.lua:5: " CM_ABORT_TEXT, .heq = 1, .rep = "1"},
+  {.name = "13s soft_concat (planned deviation)",
+   .bios = B_MAXDBL_ARGS("40000") "local x = 0\nt.gate()\nlocal ok, e = pcall(table.concat, args, ',')\n"
+           B_AFTER_PCALL,
+   .s = {{RS, 50, 1}}, .st = CM_ST_ERROR, .head = "after pcall: false|bios.lua:5: " CM_ABORT_TEXT, .heq = 1,
+   .rep = "1"},
+  {.name = "13s soft_insert (planned deviation)",
+   .bios = B_INSERT_SPARSE("12") "t.gate()\nlocal ok, e = pcall(table.insert, tab, 1, true)\n" B_AFTER_PCALL,
+   .s = {{RS, 50, 1}}, .st = CM_ST_ERROR, .head = "after pcall: false|bios.lua:9: " CM_ABORT_TEXT, .heq = 1,
+   .rep = "1"},
+  {.name = "13s soft_unpack (planned deviation)", .bios = "soft_unpack.lua", .file = 1, .s = {{RS, 50, 1}},
+   .st = CM_ST_ERROR, .head = "after pcall: false|bios.lua:51: " CM_ABORT_TEXT, .heq = 1, .rep = "1", .wd = 60},
+  {.name = "13s soft_cat_top (planned deviation, the saved PC)", .bios = "soft_cat_top.lua", .file = 1,
+   .s = {{RS, 50, 1}}, .st = CM_ST_ERROR, .head = "bios.lua:6: " CM_ABORT_TEXT, .heq = 1, .rep = ""},
+  {.name = "13s soft_cat_fn (Cobalt's text)", .bios = "soft_cat_fn.lua", .file = 1, .s = {{RS, 50, 1}},
+   .st = CM_ST_ERROR, .head = "after pcall: false|bios.lua:6: " CM_ABORT_TEXT, .heq = 1, .rep = "1"},
+  {.name = "13s soft_cat CLOSE 50 ms after the gate", .bios = "soft_cat.lua", .file = 1, .s = {{RC, 50, 1}},
+   .st = CM_ST_ABORTED, .heq = 2},
+  {.name = "13s soft_char HARD 50 ms after the gate", .bios = B_SOFT_CHAR, .s = {{RH, 50, 1}}, .st = CM_ST_ABORTED,
+   .heq = 2},
+  {.name = "13s concat_soft_normal (I21)",
+   .bios = "local N = 7990\n" B_MAXDBL_ARGS("N") "local want = table.concat(args, ',')\nt.gate()\n"
+           "local ok, e = pcall(table.concat, args, ',')\nlocal s = table.concat(args, ',')\n" B_NORMAL_TAIL("s"),
+   .s = {{RS, 50, 1}, {RS, 100, 1}}, .st = CM_ST_ERROR, .head = "done", .heq = 2, .rep = "1"},
+  {.name = "13s concat_soft_normal with cm_test_i21break mode 1: corrupted, memory-safely",
+   .bios = "local N = 7990\n" B_MAXDBL_ARGS("N") "local want = table.concat(args, ',')\nt.gate()\n"
+           "local ok, e = pcall(table.concat, args, ',')\nlocal s = table.concat(args, ',')\n" B_NORMAL_TAIL("s"),
+   .s = {{RS, 50, 1}, {RS, 100, 1}}, .st = CM_ST_ERROR, .head = "done", .rep = "2", .i21 = 1},
+  {.name = "13s i21_break_char with cm_test_i21break mode 1 (I22)",
+   .bios = "local s = string.rep('0', 100000) .. '65'\nlocal N = 7990\nlocal args = {}\n"
+           "for i = 1, N do args[i] = s end\nlocal want = string.rep('A', N)\nt.gate()\n"
+           "local ok, e = pcall(string.char, unpack(args))\nlocal r = string.char(unpack(args))\n" B_NORMAL_TAIL("r"),
+   .s = {{RS, 50, 1}, {RS, 100, 1}}, .st = CM_ST_ERROR, .head = "done", .rep = "1", .i21 = 1},
+  {.name = "13s i21_break_unpack with cm_test_i21break mode 2, SOFT every 500 us (I22, F75)",
+   .bios = "i21_break_unpack.lua", .file = 1, .st = CM_ST_ERROR, .head = "done", .rep = "1", .i21 = 2,
+   .soft500 = 1, .wd = 60}
+};
+
+static void test_s6_table(host *h)
+{
+  size_t i, len;
+  for (i = 0; i < sizeof(S6_CASES) / sizeof(S6_CASES[0]); i++) {
+    const s6case *c = &S6_CASES[i];
+    char *text = NULL;
+    if (c->file) {
+      text = bios_file(c->bios, &len);
+      if (text == NULL) {
+        check(0, c->name, "cannot read the bios file %s under docs/port-1.21.1/artifacts/s6a/bios/", c->bios);
+        continue;
+      }
+    }
+    s6_check(c, h, text != NULL ? text : c->bios, text != NULL ? len : strlen(c->bios));
+    free(text);
+  }
+}
+
+/* 13a: the hook after cm_load only; cm_request(NULL). */
+static void test_s6_hook(void)
+{
+  cm_machine *m = cm_new(LIMIT, KEY), *bad = cm_new(LIMIT, KEY);
+  lua_State *L = (lua_State *)cm_test_state(m);
+  int none = lua_gethook(L) == NULL, ld, ld2, hook, mask, count, none2, rq;
+  ld = load_z(m, "coroutine.yield()");
+  hook = lua_gethook(L) != NULL;
+  mask = lua_gethookmask(L);
+  count = lua_gethookcount(L);
+  ld2 = load_z(bad, "x = = 1");
+  none2 = lua_gethook((lua_State *)cm_test_state(bad)) == NULL;
+  rq = cm_request(NULL, CM_RQ_HARD);
+  check(none && ld == CM_ST_OK && hook && mask == LUA_MASKCOUNT && count == 10000 && ld2 == CM_ST_ERROR && none2 &&
+        rq == CM_ST_INTERNAL && cm_free(m) == CM_ST_OK && cm_free(bad) == CM_ST_OK,
+        "13a the count hook exists after cm_load only; cm_request(NULL) is INTERNAL",
+        "before cm_load: %s; load %d: hook %s, mask %d, count %d; failed load %d: %s; cm_request(NULL) %d",
+        none ? "none" : "set", ld, hook ? "set" : "none", mask, count, ld2, none2 ? "none" : "set", rq);
+}
+
+/* 13c (the units and the idle requests) and 13l (the hook stays). */
+static void test_s6_units(host *h)
+{
+  static const rstep soft50[1] = {{RS, 50, 0}}, hard100[1] = {{RH, 100, 0}};
+  static const char bios[] =
+    "while true do\n  local ok, e = pcall(function() while true do end end)\n  coroutine.yield(e)\nend";
+  s6res r;
+  cm_machine *m;
+  lua_State *L;
+  char b[1600], f[3][80];
+  int i, units = 0, act = 0, count = -1, mask = -1, st;
+  m = s6_begin("13c three units", h, bios, sizeof(bios) - 1, 0, 10, &r);
+  for (i = 0; i < 3 && r.o.load_st == CM_ST_OK; i++) {
+    st = s6_unit(m, h, soft50, 1, 0, &r);
+    filter_text(m, f[i], sizeof(f[i]));
+    if (st != CM_ST_YIELD || strcmp(f[i], "bios.lua:2: " CM_ABORT_TEXT) != 0) break;
+    units++;
+    act += hook_flag_set(m);
+    cm_request(m, 0);
+  }
+  if (m != NULL) {
+    L = (lua_State *)cm_test_state(m);
+    count = lua_gethookcount(L);
+    mask = lua_gethookmask(L);
+  }
+  if (units == 3) s6_unit(m, h, hard100, 1, 0, &r);
+  s6_end(m, h, &r);
+  check(units == 3 && act == 0 && s6_ok(&r, 0) && r.o.st == CM_ST_ABORTED && r.ms >= 0 && r.ms < 100,
+        "13c three units of pcall(loop); coroutine.yield(e), cm_request(0) after each: three YIELDs, then HARD",
+        "%d units with the filter \"bios.lua:2: %s\", HOOK_ACTIVE after %d; then %s", units, CM_ABORT_TEXT, act,
+        s6_show(&r, h, b, sizeof(b)));
+  check(count == 10000 && mask == LUA_MASKCOUNT, "13l the hook stays: count and mask after the three units",
+        "count %d, mask %d", count, mask);
+  out_free(&r.o);
+
+  /* SOFT while idle, then cm_request(0): the next unit runs normally. */
+  {
+    static const char clear[] = "local x = 0 while x < 3e7 do x = x + 1 end coroutine.yield('done') error('end', 0)";
+    m = s6_begin("13c SOFT while idle, cleared", h, clear, sizeof(clear) - 1, 0, 10, &r);
+    cm_request(m, RS);
+    cm_request(m, 0);
+    st = r.o.load_st == CM_ST_OK ? s6_unit(m, h, NULL, 0, 0, &r) : -1;
+    filter_text(m, f[0], sizeof(f[0]));
+    s6_end(m, h, &r);
+    check(st == CM_ST_YIELD && strcmp(f[0], "done") == 0 && s6_ok(&r, 0) && r.soft_done == 0,
+          "13c SOFT requested while idle, then cm_request(0): the next unit runs normally", "filter \"%s\"; %s", f[0],
+          s6_show(&r, h, b, sizeof(b)));
+    out_free(&r.o);
+  }
+  /* SOFT while idle, not cleared: the next resume raises before line 2's host call (F41). */
+  {
+    static const char idle[] = "coroutine.yield('a')\nt.mark()\nlocal x = 0 while x < 3e7 do x = x + 1 end";
+    int st1 = -1;
+    m = s6_begin("13c SOFT while idle, not cleared", h, idle, sizeof(idle) - 1, 0, 10, &r);
+    if (r.o.load_st == CM_ST_OK) st1 = s6_unit(m, h, NULL, 0, 0, &r);
+    cm_request(m, RS);
+    if (st1 == CM_ST_YIELD) s6_unit(m, h, NULL, 0, 0, &r);
+    s6_end(m, h, &r);
+    check(st1 == CM_ST_YIELD && s6_ok(&r, 0) && r.o.st == CM_ST_ERROR && s6_head(&r.o, "bios.lua:2: " CM_ABORT_TEXT)
+          && h->marks == 0, "13c SOFT requested while idle and not cleared: raised before line 2's host call (F41)",
+          "first resume %d; %s", st1, s6_show(&r, h, b, sizeof(b)));
+    out_free(&r.o);
+  }
+}
+
+/* 13f (HARD at entry), 13h (CLOSE stays), 13i (SOFT before the hook exists). */
+static void test_s6_entry(host *h)
+{
+  static const char bios[] = "coroutine.yield('a')\nt.mark()\nerror('ran', 0)";
+  s6res r;
+  cm_machine *m;
+  cm_buf ev = {0};
+  static const char close_bios[] = "coroutine.yield('a')\nerror('ran', 0)";
+  static const char loop_bios[] = "local i = 0 while true do i = i + 1 end";
+  char b[1600], name[80];
+  int first, st1, same, ab, sd;
+  uint32_t word;
+  long hk;
+  ev_begin(&ev, 1, "e");
+  for (first = 0; first < 2; first++) {
+    size_t used;
+    snprintf(name, sizeof(name), "13f HARD at entry, %s", first ? "on CM_NEW" : "while SUSPENDED");
+    m = s6_begin(name, h, bios, sizeof(bios) - 1, 0, 10, &r);
+    st1 = r.o.load_st != CM_ST_OK ? -1 : first ? CM_ST_YIELD : cm_resume(m, host_call, h, NULL, 0);
+    cm_request(m, RH);
+    used = cm_test_used(m);
+    if (st1 == CM_ST_YIELD) r.o.st = cm_resume(m, host_call, h, ev.data, ev.len);
+    same = cm_test_used(m) == used;
+    s6_end(m, h, &r);
+    check(st1 == CM_ST_YIELD && s6_ok(&r, 1) && r.o.st == CM_ST_ABORTED && same && h->marks == 0, name,
+          "cm_test_used %s; %s", same ? "unchanged" : "changed", s6_show(&r, h, b, sizeof(b)));
+    out_free(&r.o);
+  }
+  cb_free(&ev);
+
+  m = s6_begin("13h CLOSE stays", h, close_bios, sizeof(close_bios) - 1, 0, 10, &r);
+  st1 = r.o.load_st == CM_ST_OK ? cm_resume(m, host_call, h, NULL, 0) : -1;
+  cm_request(m, RC);
+  cm_request(m, 0);
+  cm_request(m, RS);
+  cm_test_abort(m, &ab, &sd, &word, &hk);
+  if (st1 == CM_ST_YIELD) r.o.st = cm_resume(m, host_call, h, NULL, 0);
+  s6_end(m, h, &r);
+  check(st1 == CM_ST_YIELD && word == (RC | RS) && s6_ok(&r, 1) && r.o.st == CM_ST_ABORTED,
+        "13h CLOSE, cm_request(0), cm_request(SOFT): the word is 0x5, the next resume is ABORTED at entry",
+        "word 0x%x; %s", (unsigned)word, s6_show(&r, h, b, sizeof(b)));
+  out_free(&r.o);
+
+  m = s6_begin("13i SOFT before the hook", h, loop_bios, sizeof(loop_bios) - 1, RS, 10, &r);
+  if (r.o.load_st == CM_ST_OK) s6_unit(m, h, NULL, 0, 0, &r);
+  s6_end(m, h, &r);
+  check(s6_ok(&r, 0) && r.o.st == CM_ST_ERROR && s6_head(&r.o, "bios.lua:1: " CM_ABORT_TEXT),
+        "13i SOFT requested on CM_NEW before cm_load, then a loop", "%s", s6_show(&r, h, b, sizeof(b)));
+  out_free(&r.o);
+}
+
+/* 13m: the Lua stack limit (D47, F52, F53). */
+static void test_s6_stack(host *h)
+{
+  static const char window[] =
+    "local K = %d\nlocal max, target = 0, math.huge\nlocal function g() while true do end end\n"
+    "local function f(n)\n  max = n\n  if n >= target then\n    while true do pcall(g) end\n  end\n  f(n + 1)\nend\n"
+    "pcall(f, 1)\ntarget = max - K\nlocal ok, e = pcall(f, 1)\nt.report(max)\nerror(tostring(e), 0)";
+  static const char *const caps[3] = {"stkov_cap2_5_0.lua", "stkov_cap2_5_200.lua", "stkov_cap2_10_0.lua"};
+  static const rstep soft30[1] = {{RS, 30, 1}};
+  s6res r;
+  cm_machine *m;
+  char b[1600], f[200], first_bad[300] = "", text[700], name[120];
+  char *bios;
+  size_t len;
+  int k, units = 0, st = -1, i, j, ab, early;
+
+  /* The scan: one unit per k from 125 to 160, SOFT 30 ms after each gate. */
+  bios = bios_file("stkov_scan.lua", &len);
+  m = bios != NULL ? s6_begin("13m scan", h, bios, len, 0, 10, &r) : NULL;
+  for (k = 125; m != NULL && r.o.load_st == CM_ST_OK && k <= 160; k++) {
+    const char *want = k <= 154 ? " false bios.lua:5: " CM_ABORT_TEXT : " false bios.lua:9: too many results to unpack";
+    char lead[16];
+    size_t fl, wl = strlen(want);
+    wd_arm("13m scan", m, 10);
+    st = s6_unit(m, h, soft30, 1, 0, &r);
+    filter_text(m, f, sizeof(f));
+    fl = strlen(f);
+    snprintf(lead, sizeof(lead), "%d lo=", k);
+    if (st == CM_ST_YIELD && strncmp(f, lead, strlen(lead)) == 0 && fl >= wl && strcmp(f + fl - wl, want) == 0)
+      units++;
+    else if (first_bad[0] == '\0') snprintf(first_bad, sizeof(first_bad), "; first other: k %d, %s \"%s\"", k,
+                                            st_name(st), f);
+    if (st != CM_ST_YIELD) break;
+    cm_request(m, 0);
+  }
+  if (st == CM_ST_YIELD) s6_unit(m, h, NULL, 0, 0, &r);
+  s6_end(m, h, &r);
+  check(bios != NULL && units == 36 && s6_ok(&r, 0) && r.o.st == CM_ST_RETURNED,
+        "13m scan: k 125-154 \"bios.lua:5: Too long without yielding\", 155-160 \"too many results to unpack\"",
+        "%s%d of 36 units as expected%s; then %s", bios != NULL ? "" : "no bios file; ", units, first_bad,
+        st_name(r.o.st));
+  out_free(&r.o);
+  free(bios);
+
+  /* No host call in the window: HARD 500 ms after the start, and CLOSE (HARD|CLOSE sets CLOSE only). */
+  for (j = 0; j < 2; j++) {
+    for (k = 3; k <= 9; k++) {
+      s6case c;
+      memset(&c, 0, sizeof(c));
+      snprintf(name, sizeof(name), "13m no host call in the window: K=%d, %s", k, j ? "HARD|CLOSE" : "HARD");
+      snprintf(text, sizeof(text), window, k);
+      c.name = name;
+      c.s[0].bits = j ? RH | RC : RH;
+      c.s[0].ms = 500;
+      c.st = CM_ST_ABORTED;
+      c.heq = 1;
+      c.rep = "";
+      s6_check(&c, h, text, strlen(text));
+    }
+  }
+
+  /* Regular hooks in the window, no request. */
+  bios = bios_file("stkov_interp_5.lua", &len);
+  if (bios != NULL) {
+    s6_run("13m regular hooks", h, bios, len, NULL, 0, 0, 0, 10, &r);
+    check(s6_ok(&r, 0) && r.o.st == CM_ST_RETURNED && strstr(h->replog, " / 1 1 ") != NULL &&
+          strstr(h->replog, " / 2 0 0 ") != NULL && strstr(h->replog, "too many results to unpack") != NULL,
+          "13m regular hooks at kmax - 5, no request: the pcall returns true, then kmax + 20 is not reached",
+          "%s", s6_show(&r, h, b, sizeof(b)));
+    out_free(&r.o);
+  } else {
+    check(0, "13m regular hooks at kmax - 5, no request", "cannot read stkov_interp_5.lua");
+  }
+  free(bios);
+
+  /* The cap: SOFT|HARD 100 ms after the gate, 10 runs of each file. */
+  for (i = 0; i < 3; i++) {
+    static const rstep sh[1] = {{RS | RH, 100, 1}};
+    bios = bios_file(caps[i], &len);
+    first_bad[0] = '\0';
+    ab = early = 0;
+    for (j = 0; bios != NULL && j < 10; j++) {
+      snprintf(name, sizeof(name), "13m the cap: %s", caps[i]);
+      s6_run(name, h, bios, len, sh, 1, 0, 0, 10, &r);
+      early += h->marks > 0;
+      if (s6_ok(&r, 0) && r.o.st == CM_ST_ABORTED && h->marks_ab == 0) ab++;
+      else if (first_bad[0] == '\0') snprintf(first_bad, sizeof(first_bad), "; first other: %s",
+                                              s6_show(&r, h, b, sizeof(b)));
+      if (j == 0) snprintf(text, sizeof(text), "; run 1: %s", s6_show(&r, h, b, sizeof(b)));
+      out_free(&r.o);
+    }
+    snprintf(name, sizeof(name), "13m the cap: %s, SOFT|HARD 100 ms after the gate, 10 runs", caps[i]);
+    /* With the cap at the bytes in use, a regular hook in the window can fail to grow the stack first: the pcall
+    ** then returns "not enough memory", and the abort comes in the bios's last spin() (F53).
+    */
+    check(bios != NULL && ab == 10, name, "%d of 10 ABORTED, %d with the window's pcall returned before the "
+          "request%s%s", ab, early, first_bad, bios != NULL ? text : "");
+    free(bios);
+  }
+}
+
+/* 13o: one request at the boundary depth (F52); each K is judged by the number of t.req calls. */
+static void test_s6_boundary(host *h)
+{
+  static const char fmt[] =
+    "local K = %d\nlocal max, target, sent = 0, math.huge, false\nlocal function f(n)\n  max = n\n"
+    "  if n == target then t.req(2) sent = true end\n  f(n + 1)\nend\npcall(f, 1)\ntarget = max - K\npcall(f, 1)\n"
+    "if not sent then error(\"not reached\", 0) end\nt.mark()\nerror(\"not stopped\", 0)";
+  char bios[600], d[1200] = "";
+  int k, aborted = 0, bad = 0;
+  size_t at = 0;
+  for (k = 4; k <= 12; k++) {
+    s6res r;
+    int good;
+    snprintf(bios, sizeof(bios), fmt, k);
+    s6_run("13o one request at the boundary depth", h, bios, strlen(bios), NULL, 0, 0, 0, 10, &r);
+    if (h->reqs == 0) good = s6_ok(&r, 0) && r.o.st == CM_ST_ERROR && s6_head(&r.o, "not reached");
+    else good = h->reqs == 1 && s6_ok(&r, 0) && r.o.st == CM_ST_ABORTED && h->marks == 0 && r.ms < 100;
+    aborted += good && r.o.st == CM_ST_ABORTED;
+    bad += !good;
+    if (at < sizeof(d))
+      at += (size_t)snprintf(d + at, sizeof(d) - at, "%sK=%d %s%s (t.req %ld, marks %d)", k > 4 ? "; " : "", k,
+                             st_name(r.o.st), good ? "" : " UNEXPECTED", h->reqs, h->marks);
+    out_free(&r.o);
+  }
+  check(bad == 0 && aborted > 0, "13o one t.req(2) at the boundary depth, K 4-12: no K hangs, at least one ABORTED",
+        "%s", d);
+}
+
+static void test_aborts(void)
+{
+  host h;
+  host_init(&h);
+  test_s6_hook();
+  test_s6_units(&h);
+  test_s6_entry(&h);
+  test_s6_table(&h);
+  test_s6_stack(&h);
+  test_s6_boundary(&h);
+  host_done(&h);
+}
+
+/* -- 14. Requests under load (S6a) ---------------------------------------------------------- */
+
+typedef struct racer {
+  cm_machine *m;
+  host *h;
+  uint32_t mask;               /* RS: bits from {0, SOFT}; 7: from 0 to 7 */
+  uint64_t seed;
+  long sent;
+  int stop;                    /* __atomic */
+} racer;
+
+/* After the first gate, cm_request with random bits in a tight loop until stop. */
+static void racer_main(void *p)
+{
+  racer *x = (racer *)p;
+  while (__atomic_load_n(&x->h->ngate, __ATOMIC_SEQ_CST) < 1) {
+    if (__atomic_load_n(&x->stop, __ATOMIC_SEQ_CST)) return;
+    thr_yield();
+  }
+  while (!__atomic_load_n(&x->stop, __ATOMIC_SEQ_CST)) {
+    cm_request(x->m, (uint32_t)rnd(&x->seed) & x->mask);
+    x->sent++;
+  }
+}
+
+static void test_requests_under_load(void)
+{
+  static const char soft_bios[] =
+    "while true do local ok, e = pcall(function() t.gate() while true do end end) coroutine.yield(e) end";
+  static const char race_bios[] =
+    "while true do pcall(function() t.gate() while true do local x = 0 while x < 1e5 do x = x + 1 end "
+    "coroutine.yield() end end) end";
+  host h;
+  s6res r;
+  cm_machine *m;
+  char b[1600], first_bad[1700] = "";
+  uint64_t rs = UINT64_C(88172645463325252);
+  double worst = 0;
+  int i, st = -1, units = 0, ab = 0, atentry = 0, other = 0, yields = 0;
+  racer x;
+  thr_box tb;
+  thr_t t;
+  host_init(&h);
+
+  /* 2,000 soft-abort units, each request 0-2 ms after the unit's gate, cm_request(0) between units. */
+  m = s6_begin("14 soft units", &h, soft_bios, sizeof(soft_bios) - 1, 0, 10, &r);
+  for (i = 0; i < 2000 && r.o.load_st == CM_ST_OK; i++) {
+    rstep s;
+    s.bits = RS; s.ms = (double)(rnd(&rs) % 3); s.gate = 1;
+    wd_arm("14 soft units", m, 10);
+    st = s6_unit(m, &h, &s, 1, 0, &r);
+    if (st != CM_ST_YIELD) break;
+    if (r.t_ret - r.sent[0] > worst) worst = r.t_ret - r.sent[0];
+    units++;
+    cm_request(m, 0);
+  }
+  s6_end(m, &h, &r);
+  check(units == 2000 && s6_ok(&r, 0), "14 2,000 soft-abort units against a compiled loop: every unit YIELDs",
+        "%d units YIELDed, worst request to return %.3f ms; last: %s", units, worst, s6_show(&r, &h, b, sizeof(b)));
+  out_free(&r.o);
+
+  /* 300 machines, HARD 0-3 ms after a random start, some before cm_resume. */
+  worst = 0;
+  for (i = 0; i < 300; i++) {
+    uint64_t u = rnd(&rs);
+    rstep s;
+    reqr q;
+    int started;
+    double t0;
+    s.bits = RH; s.ms = (double)(u % 4); s.gate = 0;
+    m = s6_begin("14 300 machines with HARD", &h, B_PCALL_LOOP, sizeof(B_PCALL_LOOP) - 1, 0, 10, &r);
+    if (m == NULL || r.o.load_st != CM_ST_OK) { other++; s6_end(m, &h, &r); out_free(&r.o); continue; }
+    memset(&q, 0, sizeof(q));
+    q.m = m; q.h = &h; q.s = &s; q.n = 1;
+    tb.fn = req_main; tb.arg = &q;
+    q.t0 = now_ms();
+    started = thr_start(&t, &tb);
+    if (u & 16) sleep_ms(1);
+    t0 = now_ms();
+    r.o.st = st = cm_resume(m, host_call, &h, NULL, 0);
+    r.t_ret = now_ms();
+    __atomic_store_n(&q.done, 1, __ATOMIC_SEQ_CST);
+    if (started) thr_join(t);
+    s6_end(m, &h, &r);
+    if (st == CM_ST_ABORTED && s6_ok(&r, r.aborting == 0)) {
+      ab++;
+      if (q.sent[0] > 0 && q.sent[0] < t0) atentry++;
+      else if (q.sent[0] > 0 && r.t_ret - q.sent[0] > worst) worst = r.t_ret - q.sent[0];
+    } else {
+      other++;
+      if (first_bad[0] == '\0') snprintf(first_bad, sizeof(first_bad), "; first other: %s",
+                                         s6_show(&r, &h, b, sizeof(b)));
+    }
+    out_free(&r.o);
+  }
+  check(ab == 300, "14 300 machines, HARD 0-3 ms after a random start: every one ABORTED",
+        "%d ABORTED (%d requested before cm_resume began), %d other, worst request to return %.3f ms (of those "
+        "requested after it)%s", ab, atentry,
+        other, worst, first_bad);
+
+  /* Racing requests, SOFT only: one machine, a thread sends random bits from {0, SOFT} in a tight loop. */
+  first_bad[0] = '\0';
+  m = s6_begin("14 racing requests, SOFT only", &h, race_bios, sizeof(race_bios) - 1, 0, 10, &r);
+  memset(&x, 0, sizeof(x));
+  x.m = m; x.h = &h; x.mask = RS; x.seed = UINT64_C(0x2545F4914F6CDD1D);
+  tb.fn = racer_main; tb.arg = &x;
+  if (m != NULL && r.o.load_st == CM_ST_OK && thr_start(&t, &tb)) {
+    for (i = 0, yields = 0; i < 1000; i++) {
+      wd_arm("14 racing requests, SOFT only", m, 10);
+      r.o.st = st = cm_resume(m, host_call, &h, NULL, 0);
+      if (st != CM_ST_YIELD) break;
+      yields++;
+    }
+    __atomic_store_n(&x.stop, 1, __ATOMIC_SEQ_CST);
+    thr_join(t);
+  }
+  s6_end(m, &h, &r);
+  check(yields == 1000 && s6_ok(&r, 0), "14 racing requests, SOFT only: 1,000 units on one machine, every one YIELDs",
+        "%d YIELDs, %ld requests; last: %s", yields, x.sent, s6_show(&r, &h, b, sizeof(b)));
+  out_free(&r.o);
+
+  /* Racing requests, all bits: 300 units on fresh machines; the requester is joined before cm_free (I15). */
+  yields = ab = other = 0;
+  for (i = 0; i < 300; i++) {
+    m = s6_begin("14 racing requests, all bits", &h, race_bios, sizeof(race_bios) - 1, 0, 10, &r);
+    memset(&x, 0, sizeof(x));
+    x.m = m; x.h = &h; x.mask = RS | RH | RC; x.seed = rnd(&rs) | 1;
+    tb.fn = racer_main; tb.arg = &x;
+    st = -1;
+    if (m != NULL && r.o.load_st == CM_ST_OK && thr_start(&t, &tb)) {
+      r.o.st = st = cm_resume(m, host_call, &h, NULL, 0);
+      __atomic_store_n(&x.stop, 1, __ATOMIC_SEQ_CST);
+      thr_join(t);
+    }
+    s6_end(m, &h, &r);
+    if ((st == CM_ST_YIELD || st == CM_ST_ABORTED) && s6_ok(&r, 0)) {
+      if (st == CM_ST_YIELD) yields++; else ab++;
+    } else {
+      other++;
+      if (first_bad[0] == '\0') snprintf(first_bad, sizeof(first_bad), "; first other: %s",
+                                         s6_show(&r, &h, b, sizeof(b)));
+    }
+    out_free(&r.o);
+  }
+  check(other == 0, "14 racing requests, all bits: 300 units on fresh machines, each YIELD or ABORTED",
+        "%d YIELD, %d ABORTED, %d other%s", yields, ab, other, first_bad);
+  host_done(&h);
+}
+
 /* -- Main ---------------------------------------------------------------------------------- */
 
 int main(int argc, char **argv)
@@ -3106,6 +4385,8 @@ int main(int argc, char **argv)
     test_threads();
     test_events();
     test_event_fuzz(100000);
+    test_aborts();
+    test_requests_under_load();
   }
   if (!smoke) {
     check(g_tb_leaks == 0 && g_cotop_errors == 0 && g_tb_badline == 0, "all: no traceback of any test has \"0x\", "
