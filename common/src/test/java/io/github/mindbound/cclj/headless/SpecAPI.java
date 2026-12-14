@@ -25,8 +25,13 @@ import java.util.concurrent.atomic.AtomicInteger;
  * One instance per machine, so the counters and latches belong to one scenario.
  */
 public final class SpecAPI implements ILuaAPI {
-    /** Calls of {@code t.mark()}. */
-    final AtomicInteger marks = new AtomicInteger();
+    /** The timeout of the scenario's machine: {@code t.soft()}, {@code t.hard()} and {@code t.silentHard()} set it. */
+    final MachineSpecs.SpecTimeout timeout;
+    /**
+     * Calls of {@code t.mark()} and {@code t.gate()}. Each call also notifies its counter's monitor, which a trigger
+     * of MachineSpecs waits on: so a delay after a gate is timed from the call, not from a poll.
+     */
+    final AtomicInteger marks = new AtomicInteger(), gates = new AtomicInteger();
     /** {@code t.block()} counts this down when it starts, then waits for {@link #release} (at most 10 s). */
     final CountDownLatch blocked = new CountDownLatch(1), release = new CountDownLatch(1);
     /**
@@ -36,6 +41,10 @@ public final class SpecAPI implements ILuaAPI {
     volatile boolean released;
     /** The machine that {@code t.reenter()} resumes from inside its own host call. */
     volatile ILuaMachine machine;
+
+    SpecAPI(MachineSpecs.SpecTimeout timeout) {
+        this.timeout = timeout;
+    }
 
     /** A result type that CC:T cannot convert: no {@code @LuaFunction} methods, not a table or a function. */
     static final class Weird {
@@ -132,7 +141,39 @@ public final class SpecAPI implements ILuaAPI {
     /** Counts its calls ({@link #marks}). */
     @LuaFunction
     public final void mark() {
-        marks.incrementAndGet();
+        count(marks);
+    }
+
+    /** Counts its calls ({@link #gates}): the point an S6a trigger is timed from. */
+    @LuaFunction
+    public final void gate() {
+        count(gates);
+    }
+
+    private static void count(AtomicInteger counter) {
+        counter.incrementAndGet();
+        synchronized (counter) {
+            counter.notifyAll();
+        }
+    }
+
+    /** The soft abort, as CC:T's Monitor sets it: the deadline is past. Within 1.5 s of startTimer, SOFT only (F44). */
+    @LuaFunction
+    public final void soft() {
+        timeout.setRemainingTime(-1);
+        timeout.refresh();
+    }
+
+    /** The hard abort, as CC:T sets it ({@code hardAbort()} calls the listeners). */
+    @LuaFunction
+    public final void hard() {
+        timeout.hardAbort();
+    }
+
+    /** Both abort flags, set without calling the listeners (F18): only a check after the resume can see them (D40). */
+    @LuaFunction
+    public final void silentHard() {
+        timeout.silentHard();
     }
 
     /** A result type that no scenario returns before scenario 27: its WARN (D9) is the first for the class. */

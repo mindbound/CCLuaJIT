@@ -6,6 +6,7 @@ import dan200.computercraft.api.lua.ILuaFunction;
 import dan200.computercraft.api.lua.LuaException;
 import dan200.computercraft.api.lua.MethodResult;
 import dan200.computercraft.api.lua.ObjectArguments;
+import dan200.computercraft.core.computer.TimeoutState;
 import dan200.computercraft.core.lua.ILuaMachine;
 import dan200.computercraft.core.lua.MachineEnvironment;
 import dan200.computercraft.core.lua.MachineException;
@@ -37,15 +38,20 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>
  * It delivers events (S2, docs/port-1.21.1/S2.md section 4.5): {@link #handleEvent} encodes the name and the
  * arguments with {@link Wire#event} and resumes the bios with them, and keeps the event filter that each YIELD gives.
- * Aborts (S6a), tables and method objects (S3) and yielding methods (S5) are not implemented yet: in a method result,
- * a table, a method object or a yielding method gives a Lua error; in an event, a table or a method object becomes
- * nil, with one WARN per class.
+ * It aborts (S6a, docs/port-1.21.1/S6a.md section 4.4): a {@link TimeoutState} listener sends the soft and hard abort
+ * flags to the native machine ({@link NativeMachine#interrupt}), which raises the soft abort in Lua as an error and
+ * ends the machine at a hard abort, and so does {@link #close} while the bios runs: {@code handleEvent} then returns
+ * {@code TIMEOUT}. Tables and method objects (S3) and yielding methods (S5) are not implemented yet: in a method
+ * result, a table, a method object or a yielding method gives a Lua error; in an event, a table or a method object
+ * becomes nil, with one WARN per class.
  * <p>
  * Threads: CC:T calls the constructor and {@link #handleEvent} on its worker threads, one call at a time, and
- * {@link #close} from any thread. {@link NativeMachine} keeps the lifecycle. The one piece of per-machine mutable
- * state is {@link #filter}: only a {@code handleEvent} writes it, after a YIELD, and the next one reads it, maybe on
- * another worker, so it is volatile. The static {@code WARNED} and {@code WARNED_EVENTS} sets, which all machines
- * share, are concurrent sets.
+ * {@link #close} from any thread. The listener runs under the {@code TimeoutState} monitor, on any thread: first
+ * inside {@code addListener} in the constructor, then on a worker, on CC:T's Monitor or on the thread that stops
+ * the computers. {@link NativeMachine} keeps the lifecycle. {@code timeout} and {@code listener} are final; the one
+ * piece of per-machine mutable state is {@link #filter}: only a {@code handleEvent} writes it, after a YIELD, and the
+ * next one reads it, maybe on another worker, so it is volatile. The static {@code WARNED} and {@code WARNED_EVENTS}
+ * sets, which all machines share, are concurrent sets.
  */
 public final class LuaJITMachine implements ILuaMachine {
     private static final Logger LOG = LoggerFactory.getLogger(LuaJITMachine.class);
@@ -73,6 +79,9 @@ public final class LuaJITMachine implements ILuaMachine {
     }
 
     private final MachineEnvironment env;
+    private final TimeoutState timeout;
+    /** One stored instance: {@code removeListener} compares by identity (F44). */
+    private final Runnable listener = this::onTimeout;
     private final Entry[] entries;
     private final NativeMachine vm;
     /**
@@ -83,7 +92,9 @@ public final class LuaJITMachine implements ILuaMachine {
     private volatile Wire.@Nullable Filter filter;
 
     /**
-     * Creates the machine: one Lua table per API of {@code environment}, and the bios compiled (not run).
+     * Creates the machine: one Lua table per API of {@code environment}, and the bios compiled (not run). Last, it
+     * registers the listener on {@code environment.timeout()}, which runs it at once: an abort already set then
+     * reaches the first {@link #handleEvent}.
      * <p>
      * Throws nothing but {@link IOException} and {@link MachineException}: anything else from a factory would wedge
      * the computer until it is recreated (F15). Only an allocation failure while the {@code MachineException} itself
@@ -95,7 +106,10 @@ public final class LuaJITMachine implements ILuaMachine {
      */
     public LuaJITMachine(MachineEnvironment environment, InputStream bios) throws IOException, MachineException {
         env = environment;
+        timeout = environment.timeout();
         if (!NativeLibrary.isLoaded()) throw new MachineException("CCLuaJIT natives are not loaded");
+        NativeMachine made = null;
+        boolean ok = false;
         try {
             byte[] biosBytes = bios.readAllBytes();
             // The spec numbers the methods across all APIs in the order they are added; entries uses the same order.
@@ -117,7 +131,10 @@ public final class LuaJITMachine implements ILuaMachine {
                 }
             }
             entries = list.toArray(new Entry[0]);
-            vm = NativeMachine.create(this::call, MEMORY_LIMIT, SECURE.nextLong(), spec.toByteArray(), biosBytes);
+            vm = made = NativeMachine.create(this::call, MEMORY_LIMIT, SECURE.nextLong(), spec.toByteArray(),
+                biosBytes);
+            timeout.addListener(listener);   // last: it runs the listener at once (F44), and the hook exists (F2)
+            ok = true;
         } catch (IOException e) {
             // Reading the bios failed, or addon code threw one without declaring it: CC:T shows its own message
             // (M1.md section 3.10).
@@ -127,7 +144,8 @@ public final class LuaJITMachine implements ILuaMachine {
             throw new MachineException(e.getMessage());
         } catch (Throwable e) {
             // Anything else, also a checked exception that addon code throws without declaring it. On every path
-            // here, the native machine either does not exist yet or create has freed it.
+            // here, the native machine either does not exist yet or create has freed it, or, when addListener threw,
+            // the finally frees it.
             MachineException failure = new MachineException("CCLuaJIT could not start: " + describe(e));
             try {
                 LOG.error("CCLuaJIT could not start a machine", e);
@@ -135,6 +153,26 @@ public final class LuaJITMachine implements ILuaMachine {
                 // Out of memory, or a throwable whose toString throws: the MachineException matters more.
             }
             throw failure;
+        } finally {
+            if (!ok && made != null) {   // only addListener can fail after create: an allocation failure
+                try {
+                    timeout.removeListener(listener);
+                } catch (Throwable ignored) {
+                    // The listener of a freed machine does nothing.
+                }
+                made.close();
+            }
+        }
+    }
+
+    /** The {@link TimeoutState} listener: under the TimeoutState monitor, on any thread. Never throws, never blocks. */
+    private void onTimeout() {
+        // isPaused() is ignored until M2 (D21).
+        try {
+            vm.interrupt((timeout.isSoftAborted() ? NativeMachine.RQ_SOFT : 0)
+                | (timeout.isHardAborted() ? NativeMachine.RQ_HARD : 0));
+        } catch (Throwable ignored) {
+            // A throw here would leave refresh(), hardAbort() or reset() and skip the listeners after this one (F44).
         }
     }
 
@@ -150,11 +188,15 @@ public final class LuaJITMachine implements ILuaMachine {
      *       nil, with one WARN per class (D27, D28);</li>
      *   <li>the bios resumes with the event; a YIELD sets the filter.</li>
      * </ol>
-     * {@code eventName == null} resumes the bios with no values and ignores {@code arguments}, as Cobalt does. A
-     * {@link #close} while the arguments are converted (addon code can run there) gives {@code TIMEOUT}, as Cobalt
-     * gives when {@code close()} interrupts it, unless the event is then dropped: a dropped event gives {@code OK}
-     * even then, and the next call throws. Log calls are best effort: one that throws changes neither the result nor
-     * the close.
+     * {@code eventName == null} resumes the bios with no values and ignores {@code arguments}, as Cobalt does.
+     * Aborts (S6a): a hard abort gives {@code TIMEOUT}, whether the resume ended at it ({@code ST_ABORTED}, also for
+     * one pending when the resume began; no log) or it came after the last hook run and the bios then yielded or
+     * returned (D40, as Cobalt checks it); the machine is then closed. The exception is the Lua stack limit: there the
+     * ERROR cases of S6a.md section 4.2 give an error result. A soft abort is a Lua error. A {@link #close}
+     * during the resume gives {@code TIMEOUT}, as Cobalt gives when {@code close()} interrupts it, and so does one
+     * while the arguments are converted (addon code can run there), unless the event is then dropped: a dropped event
+     * gives {@code OK} even then, and the next call throws. Log calls are best effort: one that throws changes
+     * neither the result nor the close.
      *
      * @throws IllegalStateException if the machine has been closed, or if it is running (which CC:T never does) and
      *                               the event is neither skipped by the filter nor dropped
@@ -200,14 +242,21 @@ public final class LuaJITMachine implements ILuaMachine {
         // close() during the resume: report what Cobalt reports when close() interrupts it. The machine is closed:
         // freed, or after ST_BUSY left unfreed and counted as a leak (NativeMachine.resume).
         if (outcome.closedWhileRunning()) return MachineResult.TIMEOUT;
-        // YIELD keeps the machine open: return before anything below allocates (the filter is a reference write).
-        // Every other status has closed it, and freed it except ST_BUSY, after which NativeMachine.resume leaves the
-        // handle unfreed as a leak.
+        if (outcome.status() == NativeMachine.ST_ABORTED) return MachineResult.TIMEOUT;   // closed and freed; no log
+        // YIELD keeps the machine open unless D40 closes it: return before anything below allocates (the filter is a
+        // reference write). Every other status has closed it, and freed it except ST_BUSY, after which
+        // NativeMachine.resume leaves the handle unfreed as a leak.
         if (outcome.status() == NativeMachine.ST_YIELD) {
+            if (timeout.isHardAborted()) {   // D40, as Cobalt: a hard abort that came after the last hook run
+                close();
+                return MachineResult.TIMEOUT;
+            }
             filter = outcome.filter();
             return MachineResult.OK;
         }
-        if (outcome.status() == NativeMachine.ST_RETURNED) return MachineResult.GENERIC_ERROR;
+        if (outcome.status() == NativeMachine.ST_RETURNED) {
+            return timeout.isHardAborted() ? MachineResult.TIMEOUT : MachineResult.GENERIC_ERROR;   // D40
+        }
         Wire.Message message = outcome.message() != null ? outcome.message() : new Wire.Message(Wire.NO_MESSAGE, -1);
         if (outcome.status() == NativeMachine.ST_ERROR) {
             // The screen shows only the first 51 columns, so the log keeps the whole traceback (F21, D7).
@@ -227,19 +276,31 @@ public final class LuaJITMachine implements ILuaMachine {
         return MachineResult.error("CCLuaJIT internal error: " + message.text());
     }
 
-    /** Pure Java: never touches native code, so it is safe from any thread at any time. */
+    /**
+     * One line: the state and the last abort request ({@link NativeMachine#stateText}, D41). Pure Java, under the
+     * machine's lock only: never touches native code, so it is safe from any thread at any time, also after
+     * {@link #close}.
+     */
     @Override
     public void printExecutionState(StringBuilder out) {
-        out.append("CCLuaJIT machine: ").append(vm.stateName()).append('\n');
+        out.append("CCLuaJIT machine: ").append(vm.stateText()).append('\n');
     }
 
     /**
-     * Any thread, any number of times. During a resume, the resume frees the machine when it returns (after
-     * {@code ST_BUSY} it leaves it unfreed, see {@link NativeMachine#resume}).
+     * Any thread, any number of times. Removes the listener first, then closes the native machine. During a resume,
+     * that interrupts the Lua code (CLOSE), and the resume frees the machine when it returns (after {@code ST_BUSY}
+     * it leaves it unfreed, see {@link NativeMachine#resume}).
      */
     @Override
     public void close() {
-        vm.close();
+        try {
+            // First, holding no lock of ours: when it returns, no listener call is in flight and none will come
+            // (F44). Holding the machine's lock here could deadlock CC:T's Monitor (S6a.md section 4.8).
+            timeout.removeListener(listener);
+        } catch (Throwable ignored) {
+            // A listener left registered only sends bits beside CLOSE, and does nothing once the machine is freed.
+        }
+        vm.close();   // takes the machine's lock; interrupts a running resume (CLOSE)
     }
 
     /**

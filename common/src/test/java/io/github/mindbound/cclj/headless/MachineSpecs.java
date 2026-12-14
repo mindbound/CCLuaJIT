@@ -4,6 +4,7 @@ import dan200.computercraft.api.filesystem.Mount;
 import dan200.computercraft.api.filesystem.WritableMount;
 import dan200.computercraft.api.lua.ILuaAPI;
 import dan200.computercraft.api.lua.LuaException;
+import dan200.computercraft.api.lua.LuaFunction;
 import dan200.computercraft.core.ComputerContext;
 import dan200.computercraft.core.apis.IAPIEnvironment;
 import dan200.computercraft.core.apis.TermAPI;
@@ -48,9 +49,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -58,6 +62,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -70,21 +75,27 @@ import java.util.stream.IntStream;
  * <p>
  * <b>Direct environment (Option A).</b> Each scenario builds a {@link MachineEnvironment} by hand: an
  * {@code ILuaContext} whose {@code issueMainThreadTask} throws, {@link MetricsObserver#discard()}, a
- * {@link ManagedTimeoutState} that never pauses, the APIs {@code term} ({@link TermAPI} on a 51x19 terminal) and
- * {@code t} ({@link SpecAPI}), and no generic methods. Before each {@code handleEvent} it calls
- * {@code startTimer(TIMEOUT)} and {@code setRemainingTime(TIMEOUT)}, as CC:T does (F10). The scenario runs on both
- * machines (LuaJIT only where marked). For LuaJIT it checks the expected result; then it compares the two runs:
- * the kind of each {@code handleEvent} result, the first line of its message, the {@code MachineException} text and
- * terminal line 0. An error result from an uncaught Lua error must have {@code stack traceback:} as its second
- * line on both machines (D7, F21). Every difference must be on the scenario's allow-list, with a reason.
+ * {@link SpecTimeout} (a {@link ManagedTimeoutState} that never pauses), the APIs {@code term} ({@link TermAPI} on a
+ * 51x19 terminal) and {@code t} ({@link SpecAPI}), and no generic methods. Before each {@code handleEvent} it calls
+ * {@code startTimer(TIMEOUT)} and {@code setRemainingTime(TIMEOUT)}, and {@code reset()} after it, as CC:T does (F10,
+ * docs/port-1.21.1/S6a.md section 6.3). The abort scenarios (S6a) set the timeout's flags from a host call
+ * ({@code t.soft()}, {@code t.hard()}, {@code t.silentHard()}), from a {@link Trigger}, timed from {@code t.gate()},
+ * {@code t.mark()} or the step, or from the test thread, also before the machine is constructed. The scenario runs
+ * on both machines (LuaJIT only where marked; for a planned deviation, Cobalt runs too and is printed, not
+ * compared). For LuaJIT it checks the expected result; then it compares the two runs: the kind of each
+ * {@code handleEvent} result, the first line of its message, the {@code MachineException} text and terminal line 0.
+ * An error result from an uncaught Lua error must have {@code stack traceback:} as its second line on both machines
+ * (D7, F21). Every difference must be on the scenario's allow-list, with a reason.
  * <p>
  * <b>Through {@code Computer} (Option B).</b> A real {@link ComputerContext} with two computer threads, an empty
- * {@link MemoryMount} as ROM and as root, and a factory that records what the machine does: B1 an error bios, B2 a
- * bios that does not compile (and can be retried), B4 three queued events reach the bios in order, B3 the context
- * closes.
+ * {@link MemoryMount} as ROM and as root, and a factory that records what the machine does, also the thread of each
+ * {@code close()} and whether {@code handleEvent} was running then: B1 an error bios, B2 a bios that does not
+ * compile (and can be retried), B4 three queued events reach the bios in order, B5 and B6 a loop that catches the
+ * soft abort reaches CC:T's real hard abort (P4, D43; B6 holds the worker in a host call until the Monitor's
+ * {@code close()}), B3 the context closes.
  * <p>
- * Each scenario has a watchdog (10 s; 120 s for Option B), which prints every thread's stack and ends the JVM with
- * {@code Runtime.halt(2)}: before S6a, a machine cannot be stopped. slf4j-simple writes the log to
+ * Each scenario has a watchdog (10 s; 180 s for Option B), which prints every thread's stack and ends the JVM with
+ * {@code Runtime.halt(2)}: a machine that ignores an abort cannot be stopped. slf4j-simple writes the log to
  * {@code System.err}, which this class tees, so a scenario can count WARN lines.
  * <pre>
  *   MachineSpecs [--report &lt;file.tsv&gt;]      Gradle: ./gradlew :common:machineSpecs
@@ -180,6 +191,7 @@ public final class MachineSpecs {
         int cursorX;
         int marks;
         long eventNanos;                         // time of the last handleEvent
+        long runNanos;                           // time of the whole run, for the console
         String log = "";                         // System.err while the scenario ran
         String extra = "";                       // scenario-specific detail for the report
         String warnTag;                          // if set, the report counts the WARN lines that name it
@@ -206,16 +218,28 @@ public final class MachineSpecs {
         }
     }
 
+    /** The timeout of one scenario: it never pauses, and {@link #silentHard} aborts it unseen (S6a.md section 6.3). */
+    static final class SpecTimeout extends ManagedTimeoutState {
+        @Override
+        protected boolean shouldPause() {
+            return false;
+        }
+
+        /**
+         * Sets SOFT and HARD as {@code hardAbort()} does, but calls no listener (F18). The flags are TimeoutState's
+         * protected fields, which a subclass may write; under the monitor, where the listeners read them (TS:66-68).
+         */
+        synchronized void silentHard() {
+            softAbort = true;
+            hardAbort = true;
+        }
+    }
+
     /** A machine environment for one scenario (Option A). */
     static final class Env {
         final Terminal terminal = new Terminal(51, 19, false);
-        final SpecAPI api = new SpecAPI();
-        final ManagedTimeoutState timeout = new ManagedTimeoutState() {
-            @Override
-            protected boolean shouldPause() {
-                return false;
-            }
-        };
+        final SpecTimeout timeout = new SpecTimeout();
+        final SpecAPI api = new SpecAPI(timeout);
         final MachineEnvironment env;
 
         Env(ILuaAPI... more) {
@@ -241,7 +265,10 @@ public final class MachineSpecs {
             return m;
         }
 
-        /** One {@code handleEvent(null, null)}, timed, after the timer calls CC:T makes before each work unit. */
+        /**
+         * One {@code handleEvent(null, null)}, timed, between the timer calls CC:T makes before each work unit and
+         * the {@code reset()} it makes after it.
+         */
         Step event(ILuaMachine m, Run r) {
             return event(m, r, null, null);
         }
@@ -257,6 +284,7 @@ public final class MachineSpecs {
                 return new Step("throws", e.toString());
             } finally {
                 r.eventNanos = System.nanoTime() - t0;
+                timeout.reset();   // CT:792-793: without it, a soft abort could not come again in a later step
             }
         }
 
@@ -314,10 +342,17 @@ public final class MachineSpecs {
     }
 
     /**
-     * @param expect checks the LuaJIT run: null if it is right, else what is wrong
-     * @param allow  the allowed difference from Cobalt, or null; unused for a LuaJIT-only scenario
+     * @param expect    checks the LuaJIT run: null if it is right, else what is wrong
+     * @param allow     the allowed difference from Cobalt, or null; unused for a LuaJIT-only scenario
+     * @param deviation the planned deviation of a LuaJIT-only scenario (S6a.md section 2.2): the first line Cobalt is
+     *                  expected to give. Cobalt then runs too, and its run is printed, never compared. Null: no
+     *                  Cobalt run
      */
-    record Scenario(String id, String name, boolean luajitOnly, Body body, Function<Run, String> expect, Allow allow) {
+    record Scenario(String id, String name, boolean luajitOnly, Body body, Function<Run, String> expect, Allow allow,
+                    String deviation) {
+        Scenario(String id, String name, boolean luajitOnly, Body body, Function<Run, String> expect, Allow allow) {
+            this(id, name, luajitOnly, body, expect, allow, null);
+        }
     }
 
     static Body bios(String bios) {
@@ -479,6 +514,8 @@ public final class MachineSpecs {
         l.add(new Scenario("28", "constructor_failures", true, MachineSpecs::constructorFailures,
             MachineSpecs::constructorExpect, null));
         eventScenarios(l);
+        abortScenarios(l);
+        hardScenarios(l);
         return l;
     }
 
@@ -727,16 +764,435 @@ public final class MachineSpecs {
             errorLine("Java Exception Thrown: java.lang.IllegalStateException: Machine is already running"), null));
     }
 
-    /** The machine of an event scenario: one {@code handleEvent} per {@link #step}, each recorded in the run. */
+    /** CC:T's abort text (TimeoutState.ABORT_MESSAGE). */
+    static final String TOO_LONG = "Too long without yielding";
+    /** {@code S} of S6a.md section 6.3: the subject of the pathological patterns. */
+    static final String S = "local s = string.rep(\"a\", 1e4)\n";
+    /** The usual trigger of the S6a scenarios: SOFT 50 ms after the first {@code t.gate()}. */
+    static final Consumer<Trigger> SOFT = t -> t.gate(1, 50, SpecAPI::soft);
+    /** SOFT 50 ms after the first {@code t.gate()}, then HARD 50 ms after the first {@code t.mark()}. */
+    static final Consumer<Trigger> SOFT_THEN_HARD = t -> t.gate(1, 50, SpecAPI::soft).mark(1, SpecAPI::hard);
+    /** HARD 50 ms after the first {@code t.gate()}. */
+    static final Consumer<Trigger> HARD = t -> t.gate(1, 50, SpecAPI::hard);
+    /**
+     * SOFT 20 ms after the first {@code t.gate()}: the parse of scenarios 68 and 68b ends soon after the gate (E-S6.3);
+     * scenario 72 as the prototype ran it.
+     */
+    static final Consumer<Trigger> SOFT_20 = t -> t.gate(1, 20, SpecAPI::soft);
+
+    /** Scenarios 51-60: soft aborts (S6a, docs/port-1.21.1/S6a.md section 6.3). */
+    static void abortScenarios(List<Scenario> l) {
+        l.add(new Scenario("51", "soft_loop", false, triggered("t.gate()\nwhile true do end\n", 1, SOFT),
+            both(errorLine("bios.lua:2: " + TOO_LONG), logCount("WARN", 1, "Top level coroutine errored")), null));
+        l.add(new Scenario("52", "soft_in_host_call", false, bios("t.soft()\nlocal x = 1\nerror(\"not raised\", 0)\n"),
+            errorLine("bios.lua:2: " + TOO_LONG), null));
+        // D37: one soft abort per work unit, so the second pcall(spin) runs on until the hard abort.
+        l.add(new Scenario("53", "soft_once", false, triggered("""
+            local function spin() while true do end end
+            t.gate()
+            local ok, e = pcall(spin)
+            term.write(tostring(ok) .. "|" .. e)
+            t.mark()
+            pcall(spin)
+            error("not stopped", 0)
+            """, 1, SOFT_THEN_HARD), both(stepsAre("TIMEOUT"), line0Is("false|bios.lua:1: " + TOO_LONG)), null));
+        // Env.event's reset() after each step makes the next soft abort possible.
+        l.add(new Scenario("54", "soft_per_unit", false, triggered("""
+            local n = 0
+            while true do
+              local ok, e = pcall(function() t.gate() while true do end end)
+              n = n + 1
+              term.setCursorPos(1, 1) term.write(n .. "|" .. e)
+              coroutine.yield()
+            end
+            """, 3, t -> t.gate(1, 50, SpecAPI::soft).gate(2, 50, SpecAPI::soft).gate(3, 50, SpecAPI::soft)),
+            both(stepsAre("OK", "OK", "OK"), line0Is("3|bios.lua:3: " + TOO_LONG)), null));
+        // 55a-55h: D38, the position of the innermost Lua frame, as Cobalt gives it (F45).
+        l.add(new Scenario("55a", "soft_find", false, triggered(S + """
+            t.gate()
+            local ok, e = pcall(string.find, s, ".-.-.-.-b$")
+            error(tostring(ok) .. "|" .. e, 0)
+            """, 1, SOFT), errorLine("false|bios.lua:3: " + TOO_LONG), null));
+        l.add(new Scenario("55b", "soft_match", false, triggered(S + """
+            t.gate()
+            local ok, e = pcall(string.match, s, ".-.-.-.-b$")
+            error(tostring(ok) .. "|" .. e, 0)
+            """, 1, SOFT), errorLine("false|bios.lua:3: " + TOO_LONG), null));
+        l.add(new Scenario("55c", "soft_gmatch", false, triggered(S + """
+            t.gate()
+            local ok, e = pcall(function()
+              for x in s:gmatch(".-.-.-.-b$") do end
+            end)
+            error(tostring(ok) .. "|" .. e, 0)
+            """, 1, SOFT), errorLine("false|bios.lua:4: " + TOO_LONG), null));
+        l.add(new Scenario("55d", "soft_find_uncaught", false, triggered(S + """
+            t.gate()
+            string.find(s, ".-.-.-.-b$")
+            """, 1, SOFT), errorLine("bios.lua:3: " + TOO_LONG), null));
+        l.add(new Scenario("55e", "soft_sort_comparator", false, triggered("""
+            t.gate()
+            local ok, e = pcall(table.sort, {3, 2, 1}, function(a, b)
+              while true do end
+            end)
+            error(tostring(ok) .. "|" .. e, 0)
+            """, 1, SOFT), errorLine("false|bios.lua:3: " + TOO_LONG), null));
+        l.add(new Scenario("55f", "soft_builtin", false, triggered("""
+            local t2 = {} for i = 1, 3e5 do t2[i] = i end
+            t.gate()
+            local ok, e = pcall(function()
+              while true do table.remove(t2, 1) t2[#t2 + 1] = 0 end
+            end)
+            error(tostring(ok) .. "|" .. e, 0)
+            """, 1, SOFT), errorLine("false|bios.lua:4: " + TOO_LONG), null));
+        l.add(new Scenario("55g", "soft_coroutine", false, triggered("""
+            local co = coroutine.create(function()
+              while true do end
+            end)
+            t.gate()
+            local ok, e = coroutine.resume(co)
+            error(tostring(ok) .. "|" .. e .. "|" .. coroutine.status(co), 0)
+            """, 1, SOFT), errorLine("false|bios.lua:2: " + TOO_LONG + "|dead"), null));
+        l.add(new Scenario("55h", "soft_format_tostring", false, triggered("""
+            t.gate()
+            local o = setmetatable({}, {__tostring = function()
+              while true do end
+            end})
+            local ok, e = pcall(string.format, "%s", o)
+            error(tostring(ok) .. "|" .. tostring(e), 0)
+            """, 1, SOFT), errorLine("false|bios.lua:3: " + TOO_LONG), null));
+        // 56 and 57: patch 02 runs no xpcall handler for a hook error (F46).
+        l.add(new Scenario("56", "soft_xpcall", true, triggered("""
+            t.gate()
+            local ok, e = xpcall(function()
+              while true do end
+            end, function(m) return "H:" .. m end)
+            error(tostring(ok) .. "|" .. e, 0)
+            """, 1, SOFT), errorLine("false|bios.lua:3: " + TOO_LONG), null, "false|H:bios.lua:3: " + TOO_LONG));
+        l.add(new Scenario("57", "soft_xpcall_handler_loops", true, triggered("""
+            t.gate()
+            local ok, e = xpcall(function() error("boom") end, function(m)
+              while true do end
+            end)
+            error(tostring(ok) .. "|" .. tostring(e), 0)
+            """, 1, SOFT), errorLine("false|bios.lua:3: " + TOO_LONG), null, "false|error in error handling"));
+        // 58 and 59: a soft abort set while no Lua runs is served at the first bytecode of the next step (F41),
+        // unless a reset() clears it first.
+        String idle = "coroutine.yield()\nt.mark()\nerror(\"ran\", 0)\n";
+        l.add(new Scenario("58", "soft_idle", false, script(idle, null, x -> {
+            x.step(null, null);
+            x.e.api.soft();
+            x.step(null, null);
+        }), both(stepsAre("OK", "error: bios.lua:2: " + TOO_LONG), marks(0)), null));
+        l.add(new Scenario("59", "soft_cleared", false, script(idle, null, x -> {
+            x.step(null, null);
+            x.e.api.soft();
+            x.e.timeout.reset();
+            x.step(null, null);
+        }), both(stepsAre("OK", "error: ran"), marks(1)), null));
+        // D39: the soft abort in the load reader must not leave the hook off, or the hard abort would never come.
+        l.add(new Scenario("60", "soft_load_reader", false, triggered("""
+            t.gate()
+            local f, e = load(function()
+              while true do end
+            end)
+            term.write(tostring(f) .. "|" .. tostring(e))
+            t.mark()
+            while true do end
+            """, 1, SOFT_THEN_HARD), both(stepsAre("TIMEOUT"), line0Is("nil|bios.lua:3: " + TOO_LONG)), null));
+    }
+
+    /**
+     * Scenarios 61-72: hard aborts, close() while Lua runs, printExecutionState, and the soft aborts in the parser
+     * and in C functions (S6a, docs/port-1.21.1/S6a.md section 6.3). Scenario 73 is not in the spec: it checks that
+     * close() removes the listener (F44, A12), which no other scenario sees.
+     */
+    static void hardScenarios(List<Scenario> l) {
+        // 61a-61k: the bios of the spec's Cobalt probe (EVIDENCE.md E-S6.3; (k) from the first review's probe).
+        Function<Run, String> timeout = stepsAre("TIMEOUT");
+        // A13: ST_ABORTED gives TIMEOUT with no log.
+        l.add(new Scenario("61a", "hard_loop", false, triggered("t.gate()\nwhile true do end\n", 1, HARD),
+            both(timeout, both(logCount("WARN", 0, "LuaJITMachine"), logCount("ERROR", 0, "LuaJITMachine"))), null));
+        l.add(new Scenario("61b", "hard_pcall_loop", false, triggered("""
+            t.gate()
+            while true do pcall(function() while true do end end) end
+            """, 1, HARD), timeout, null));
+        l.add(new Scenario("61c", "hard_xpcall_loop", false, triggered("""
+            t.gate()
+            while true do xpcall(function() while true do end end, function() while true do end end) end
+            """, 1, HARD), timeout, null));
+        l.add(new Scenario("61d", "hard_xpcall_err", false, triggered("""
+            t.gate()
+            while true do xpcall(function() error("x") end, function() while true do end end) end
+            """, 1, HARD), timeout, null));
+        l.add(new Scenario("61e", "hard_nested", false, triggered("""
+            local function mk(f) return coroutine.create(f) end
+            local c3 = mk(function() while true do end end)
+            local c2 = mk(function() while true do coroutine.resume(c3) end end)
+            local c1 = mk(function() while true do coroutine.resume(c2) end end)
+            t.gate()
+            while true do coroutine.resume(c1) end
+            """, 1, HARD), timeout, null));
+        l.add(new Scenario("61f", "hard_find", false, triggered(S + """
+            t.gate()
+            while true do pcall(string.find, s, ".-.-.-.-b$") end
+            """, 1, HARD), timeout, null));
+        l.add(new Scenario("61g", "hard_wrap_hot_parent", false, triggered("""
+            local w = coroutine.wrap(function() for i = 1, 2e5 do coroutine.yield() end t.gate() while true do end end)
+            while true do w() end
+            """, 1, HARD), timeout, null));
+        l.add(new Scenario("61h", "hard_gsub_wrap", false, triggered("""
+            local w = coroutine.wrap(function() t.gate() while true do end end)
+            while true do pcall(string.gsub, string.rep("a", 3e6), "a", w) end
+            """, 1, HARD), timeout, null));
+        l.add(new Scenario("61i", "hard_sort_wrap", false, triggered("""
+            local t2 = {} for i = 1, 2e5 do t2[i] = (i * 7919) % 2e5 end
+            t.gate()
+            while true do pcall(table.sort, t2, coroutine.wrap(function() while true do end end)) end
+            """, 1, HARD), timeout, null));
+        l.add(new Scenario("61j", "hard_load_reader", false, triggered("""
+            t.gate()
+            while true do load(function() while true do end end) end
+            """, 1, HARD), timeout, null));
+        l.add(new Scenario("61k", "hard_format_tostring", false, triggered("""
+            t.gate()
+            local o = setmetatable({}, {__tostring = function() while true do end end})
+            while true do pcall(string.format, "%s", o) end
+            """, 1, HARD), timeout, null));
+        // D48: the bios of Tier 0 13n's labels_multi. Without the parser poll, the step trips the watchdog (F57).
+        l.add(new Scenario("61l", "hard_load_labels", false, triggered("""
+            local p = {}
+            for i = 1, 65000 do p[i] = "::l" .. i .. ":: do end" end
+            local body = "local function f() " .. table.concat(p, " ") .. " end\\n"
+            p = nil
+            local s = string.rep(body, 8)
+            body = nil
+            t.gate()
+            local f, e = load(s)
+            t.mark()
+            while true do end
+            """, 1, HARD), both(timeout, marks(0)), null));
+        // D47: Tier 0 13m's window bios, K = 5. The loop at max - 5 makes no host call, so HARD is timed from the step.
+        l.add(new Scenario("61m", "hard_stack_window", true, triggered("""
+            local K = 5
+            local max, target = 0, math.huge
+            local function g() while true do end end
+            local function f(n)
+              max = n
+              if n >= target then
+                while true do pcall(g) end
+              end
+              f(n + 1)
+            end
+            pcall(f, 1)
+            target = max - K
+            local ok, e = pcall(f, 1)
+            t.mark()
+            error(tostring(e), 0)
+            """, 1, t -> t.after(500, SpecAPI::hard)), both(timeout, marks(0)), null));
+        l.add(new Scenario("62", "hard_in_host_call", false, bios("t.hard()\nt.mark()\nerror(\"not stopped\", 0)\n"),
+            both(timeout, marks(0)), null));
+        // I18: after the hard abort, the CALL that table.sort re-runs in w must not reach t.mark (F55).
+        l.add(new Scenario("62b", "hard_sort_wrap_host", false, bios("""
+            local w = coroutine.wrap(function()
+              while true do t.mark(t.hard()) end
+            end)
+            local x = {} for i = 1, 100 do x[i] = i end
+            pcall(table.sort, x, w)
+            error("not stopped", 0)
+            """), both(timeout, marks(0)), null));
+        // 63 and 64: a hard abort set while idle ends the next resume at its entry; a filtered event makes no resume,
+        // and Env.event's reset() after it clears the abort.
+        String want = "coroutine.yield(\"want\")\nt.mark()\nerror(\"ran\", 0)\n";
+        l.add(new Scenario("63", "hard_at_entry", false, script(want, null, x -> {
+            x.step(null, null);
+            x.e.timeout.hardAbort();
+            x.step("want", null);
+        }), both(stepsAre("OK", "TIMEOUT"), marks(0)), null));
+        l.add(new Scenario("64", "hard_at_entry_filtered", false, script(want, null, x -> {
+            x.step(null, null);
+            x.e.timeout.hardAbort();
+            x.step("other", null);
+            x.step("want", null);
+        }), both(stepsAre("OK", "OK", "error: ran"), marks(1)), null));
+        // 65 and 65b: D40, a hard abort that no hook run saw, checked after the resume as Cobalt does.
+        l.add(new Scenario("65", "hard_after_yield", false, script("t.silentHard()\ncoroutine.yield()\nt.mark()\n",
+            null, x -> {
+                x.step(null, null);
+                x.step(null, null);
+            }), stepsAre("TIMEOUT", "throws: " + CLOSED), null));
+        l.add(new Scenario("65b", "hard_after_return", false, bios("t.silentHard()\n"), timeout, null));
+        l.add(new Scenario("66", "close_runaway", false, MachineSpecs::closeRunaway, both(r -> r.fault, timeout),
+            null));
+        l.add(new Scenario("67", "print_state", true, MachineSpecs::printState, both(r -> r.fault, timeout), null));
+        // 68 and 68b: D48, a soft abort in the parser; 68b raises it at the load call, where Cobalt's reader names its
+        // own line (S6a.md section 2.2).
+        l.add(new Scenario("68", "soft_load_string", false, triggered("""
+            local src = string.rep("x = 1 ", 2e6)
+            t.gate()
+            local ok, f = pcall(load, src)
+            error(tostring(ok) .. "|" .. tostring(f), 0)
+            """, 1, SOFT_20), errorLine("false|bios.lua:3: " + TOO_LONG), null));
+        l.add(new Scenario("68b", "soft_load_reader_one", true, triggered("""
+            local src = string.rep("x = 1 ", 2e6)
+            local done = false
+            local function rd()
+              if done then return nil end
+              done = true
+              return src
+            end
+            t.gate()
+            local f, e = load(rd)
+            error(tostring(f) .. "|" .. tostring(e), 0)
+            """, 1, SOFT_20), errorLine("nil|bios.lua:9: " + TOO_LONG), null, "nil|bios.lua:4: " + TOO_LONG));
+        // 69, 70 and 72: planned deviations of the default-comparator sort (F59), a wrap function called from Lua
+        // (F60) and a polling C function reached by a tail call (F61).
+        l.add(new Scenario("69", "soft_sort_default", true, triggered("""
+            local t2 = {} for i = 1, 1e6 do t2[i] = (i * 7919) % 1e6 end
+            t.gate()
+            local ok, e = pcall(table.sort, t2)
+            error(tostring(ok) .. "|" .. tostring(e), 0)
+            """, 1, SOFT), errorLine("false|bios.lua:3: " + TOO_LONG), null, "bios.lua:4: " + TOO_LONG));
+        l.add(new Scenario("70", "soft_wrap_uncaught", true, triggered("""
+            t.gate()
+            local w = coroutine.wrap(function()
+              while true do end
+            end)
+            w()
+            """, 1, SOFT), errorLine("bios.lua:5: bios.lua:3: " + TOO_LONG), null, "bios.lua:3: " + TOO_LONG));
+        // I17: the listener runs inside addListener and sends SOFT|HARD; the entry check gives ABORTED.
+        l.add(new Scenario("71", "hard_before_create", false, script("t.mark()\nerror(\"ran\", 0)\n",
+            SpecTimeout::hardAbort, x -> x.step(null, null)), both(timeout, marks(0)), null));
+        l.add(new Scenario("72", "soft_find_tail", true, triggered("""
+            local s = string.rep("a", 3e4)
+            local ok, f = pcall(function()
+              t.gate()
+              return string.find(s, ".-.-.-.-b$")
+            end)
+            error(tostring(ok) .. "|" .. tostring(f), 0)
+            """, 1, SOFT_20), errorLine("false|bios.lua:2: " + TOO_LONG), null, "false|bios.lua:4: " + TOO_LONG));
+        // F44, A12: close() removes the one stored listener, so a later hard abort no longer reaches the machine.
+        l.add(new Scenario("73", "hard_after_close", true, script("t.block()\n", null, x -> {
+            StringBuilder state = new StringBuilder();
+            whileBlocked(x, () -> {
+                x.m.close();
+                x.e.timeout.hardAbort();
+                x.m.printExecutionState(state);
+            });
+            x.r.extra = "after close() and hardAbort(): '" + esc(state.toString()) + "'";
+            String expected = "CCLuaJIT machine: closed; abort requested (close) ";
+            if (x.r.fault == null && !state.toString().startsWith(expected)) x.r.fault = x.r.extra;
+        }), both(r -> r.fault, timeout), null));
+    }
+
+    /**
+     * Scenario 66: {@code close()} on {@code spec-close} while a loop runs (S6a.md section 2.3 item 13). It must
+     * return at once, the step must return within 100 ms of the call, and the resume must have freed the native
+     * machine by then.
+     */
+    static Run closeRunaway(String machine, ILuaMachine.Factory factory) throws Exception {
+        long[] at = new long[2];   // close() called, close() returned; read after the join
+        AtomicReference<Thread> closer = new AtomicReference<>();
+        int live0 = NativeMachine.live(), leaked0 = NativeMachine.leaked();
+        return script("t.gate()\nwhile true do end\n", null, x -> {
+            x.trigger.gate(1, 50, a -> {
+                Thread c = new Thread(() -> {
+                    at[0] = System.nanoTime();
+                    a.machine.close();
+                    at[1] = System.nanoTime();
+                }, "spec-close");
+                closer.set(c);
+                c.start();
+            });
+            x.step(null, null);
+            long end = System.nanoTime();
+            int live = NativeMachine.live() - live0, leaked = NativeMachine.leaked() - leaked0;
+            Thread c = closer.get();
+            if (c == null) {
+                x.r.fault = "close() was not called";
+                return;
+            }
+            c.join();
+            double closeMs = (at[1] - at[0]) / 1e6, stepMs = (end - at[0]) / 1e6;
+            x.r.extra = String.format("close() returned in %.3f ms, the step %.3f ms after the call; live %+d, "
+                + "leaked %+d after the step", closeMs, stepMs, live, leaked);
+            // stepMs < 0: the step ended before the close(), so the close() interrupted nothing.
+            if (closeMs >= 100 || stepMs < 0 || stepMs >= 100 || live != 0 || leaked != 0) x.r.fault = x.r.extra;
+        }).run(machine, factory);
+    }
+
+    /**
+     * Scenario 67 (D41): {@code printExecutionState} from the test thread while {@code t.block()} blocks, before and
+     * after {@code hardAbort()}; then the release, and the step ends at the abort.
+     */
+    static Run printState(String machine, ILuaMachine.Factory factory) throws Exception {
+        return script("t.block()\n", null, x -> {
+            StringBuilder before = new StringBuilder(), after = new StringBuilder();
+            whileBlocked(x, () -> {
+                x.m.printExecutionState(before);
+                x.e.timeout.hardAbort();
+                x.m.printExecutionState(after);
+            });
+            x.r.extra = "before '" + esc(before.toString()) + "', after '" + esc(after.toString()) + "'";
+            if (x.r.fault == null && (!before.toString().equals("CCLuaJIT machine: running; no abort requested\n")
+                || !after.toString().startsWith("CCLuaJIT machine: running; abort requested (soft, hard)"))) {
+                x.r.fault = x.r.extra;
+            }
+        }).run(machine, factory);
+    }
+
+    /**
+     * One step on {@code spec-event}, and {@code during} on the test thread while {@code t.block()} blocks it; then
+     * the release.
+     */
+    static void whileBlocked(EventRun x, Runnable during) throws InterruptedException {
+        Thread worker = new Thread(() -> x.step(null, null), "spec-event");
+        worker.start();
+        try {
+            if (!x.e.api.blocked.await(5, TimeUnit.SECONDS)) x.r.fault = "t.block() was not reached in 5 s";
+            during.run();
+        } finally {
+            x.e.api.release.countDown();
+            worker.join();
+        }
+    }
+
+    /**
+     * An S6a scenario: up to {@code events} calls {@code handleEvent(null, null)}, stopping after the first not OK,
+     * with the trigger that {@code arm} sets up before the first.
+     */
+    static Body triggered(String bios, int events, Consumer<Trigger> arm) {
+        return script(bios, null, x -> {
+            arm.accept(x.trigger);
+            for (int i = 0; i < events; i++) if (!x.step(null, null).kind().equals("OK")) break;
+        });
+    }
+
+    /** Terminal line 0 is {@code text}, then only blanks. */
+    static Function<Run, String> line0Is(String text) {
+        return r -> r.line0.stripTrailing().equals(text) ? null : "terminal line 0 '" + esc(r.line0.stripTrailing())
+            + "', expected '" + esc(text) + "'";
+    }
+
+    /** {@code t.mark()} was called {@code n} times. */
+    static Function<Run, String> marks(int n) {
+        return r -> r.marks == n ? null : "t.mark() called " + r.marks + " time(s), expected " + n;
+    }
+
+    /**
+     * The machine of a scripted scenario: one {@code handleEvent} per {@link #step}, each recorded in the run, and
+     * the scenario's {@link Trigger}.
+     */
     static final class EventRun {
         final Env e;
         final Run r;
         final ILuaMachine m;
+        final Trigger trigger;
 
         EventRun(Env e, Run r, ILuaMachine m) {
             this.e = e;
             this.r = r;
             this.m = m;
+            trigger = new Trigger(e.api);
         }
 
         /** {@code handleEvent(name, args)}; {@code args} may be null. */
@@ -759,27 +1215,124 @@ public final class MachineSpecs {
      * then the machine is closed.
      */
     static Body events(String bios, boolean boot, Steps steps) {
+        return script(SHOW + bios, null, x -> {
+            if (boot) x.step(null, null);
+            steps.run(x);
+        });
+    }
+
+    /**
+     * A scripted scenario: {@code before} acts on the timeout, if not null, before the machine is constructed
+     * (scenario 71); the machine runs {@code bios}; then {@code steps}; then the trigger is stopped, and the machine
+     * closed. A trigger action that did not run or threw becomes a last step {@code trigger}, so no check can pass.
+     */
+    static Body script(String bios, Consumer<SpecTimeout> before, Steps steps) {
         return (machine, factory) -> {
             Env e = new Env();
             Run r = new Run(machine);
+            if (before != null) before.accept(e.timeout);
             ILuaMachine m;
             try {
-                m = e.create(factory, SHOW + bios);
+                m = e.create(factory, bios);
             } catch (MachineException x) {
                 r.exception = x.getMessage();
                 e.finish(r);
                 return r;
             }
+            EventRun x = new EventRun(e, r, m);
             try {
-                EventRun x = new EventRun(e, r, m);
-                if (boot) x.step(null, null);
                 steps.run(x);
             } finally {
-                m.close();
+                try {
+                    String fault = x.trigger.close();
+                    if (fault != null) r.steps.add(new Step("trigger", fault));
+                } finally {
+                    m.close();
+                }
             }
             e.finish(r);
             return r;
         };
+    }
+
+    /**
+     * The trigger of a scenario (S6a.md section 6.3): one thread, {@code spec-trigger}, runs the actions in the order
+     * they were added; each waits for its condition once the action before it has run, then for its delay. The
+     * thread starts with the first action. {@link #close} interrupts it and waits for it, so no action outlives its
+     * scenario; an action reaches only its own scenario's API, timeout and machine in any case.
+     */
+    static final class Trigger {
+        private record Action(String what, AtomicInteger counter, int k, long ms, Consumer<SpecAPI> run) {
+        }
+
+        private final SpecAPI api;
+        private final List<Action> added = new ArrayList<>();
+        private final BlockingQueue<Action> queue = new LinkedBlockingQueue<>();
+        private final AtomicInteger ran = new AtomicInteger();
+        private volatile String failure;
+        private Thread thread;
+
+        Trigger(SpecAPI api) {
+            this.api = api;
+        }
+
+        /** {@code run}, {@code ms} after the k-th {@code t.gate()}. */
+        Trigger gate(int k, long ms, Consumer<SpecAPI> run) {
+            return add(new Action(ms + " ms after t.gate() #" + k, api.gates, k, ms, run));
+        }
+
+        /** {@code run}, 50 ms after the k-th {@code t.mark()}. */
+        Trigger mark(int k, Consumer<SpecAPI> run) {
+            return add(new Action("50 ms after t.mark() #" + k, api.marks, k, 50, run));
+        }
+
+        /** {@code run}, {@code ms} after now, or after the action before it ran if that is later (scenario 61m). */
+        Trigger after(long ms, Consumer<SpecAPI> run) {
+            return add(new Action(ms + " ms after it was added", null, 0, ms, run));
+        }
+
+        private Trigger add(Action a) {
+            added.add(a);
+            queue.add(a);
+            if (thread == null) {
+                thread = new Thread(this::loop, "spec-trigger");
+                thread.setDaemon(true);
+                thread.start();
+            }
+            return this;
+        }
+
+        private void loop() {
+            Action a = null;
+            try {
+                while (true) {
+                    a = queue.take();
+                    if (a.counter() != null) {
+                        synchronized (a.counter()) {   // SpecAPI notifies it on each call
+                            while (a.counter().get() < a.k()) a.counter().wait();
+                        }
+                    }
+                    Thread.sleep(a.ms());
+                    a.run().accept(api);
+                    ran.incrementAndGet();
+                }
+            } catch (InterruptedException e) {
+                // close()
+            } catch (Throwable t) {
+                failure = "the trigger action " + a.what() + " threw " + t;
+                System.out.println("machineSpecs: " + failure);   // before a watchdog dump, if the step now hangs
+            }
+        }
+
+        /** Stops the thread and waits for it: null if every action ran, else what went wrong. */
+        String close() throws InterruptedException {
+            if (thread == null) return null;
+            thread.interrupt();
+            thread.join();
+            if (failure != null) return failure;
+            return ran.get() == added.size() ? null : "the trigger action " + added.get(ran.get()).what()
+                + " did not run";
+        }
     }
 
     /**
@@ -1158,12 +1711,16 @@ public final class MachineSpecs {
         ScheduledFuture<?> dog = watchdog(s.id() + " " + s.name() + " (" + machine + ")", watchdogS);
         tee.start();
         Run r = null;
+        long t0 = System.nanoTime();
         try {
             r = s.body().run(machine, factory);
             return r;
         } finally {
             String log = tee.stop();
-            if (r != null) r.log = log;
+            if (r != null) {
+                r.log = log;
+                r.runNanos = System.nanoTime() - t0;
+            }
             dog.cancel(false);
         }
     }
@@ -1196,6 +1753,11 @@ public final class MachineSpecs {
                 } else {
                     problems.add("differs from Cobalt: " + d);
                 }
+            } else if (s.deviation() != null) {
+                co = runOne(s, "cobalt", cobalt, 10);
+                note = "planned deviation, not compared (S6a.md section 2.2); Cobalt's first line "
+                    + (co.last().line(0).equals(s.deviation()) ? "is" : "is not") + " the planned '"
+                    + esc(s.deviation()) + "'";
             }
         } catch (Throwable t) {
             problems.add("threw " + t);
@@ -1207,7 +1769,10 @@ public final class MachineSpecs {
             case "allowed" -> allowed++;
             default -> passed++;
         }
-        System.out.println(String.format("%-4s %-3s %s", verdict.equals("allowed") ? "ok" : verdict, s.id(), s.name()));
+        String took = lj == null ? "" : " (luajit " + lj.runNanos / 1_000_000 + " ms"
+            + (co == null ? "" : ", cobalt " + co.runNanos / 1_000_000 + " ms") + ")";
+        System.out.println(String.format("%-4s %-3s %s%s", verdict.equals("allowed") ? "ok" : verdict, s.id(), s.name(),
+            took));
         System.out.println("       luajit: " + (lj == null ? "-" : lj.show()));
         if (co != null) System.out.println("       cobalt: " + co.show());
         for (String p : problems) System.out.println("       problem: " + p);
@@ -1234,8 +1799,32 @@ public final class MachineSpecs {
     /** Records what the machines made by a factory do. */
     static final class Recorder {
         final AtomicInteger creates = new AtomicInteger(), closes = new AtomicInteger();
+        /** The {@code handleEvent} calls in progress, which each {@code close()} reads. */
+        final AtomicInteger inEvent = new AtomicInteger();
         final List<MachineResult> results = new CopyOnWriteArrayList<>();
+        final List<Close> closeCalls = new CopyOnWriteArrayList<>();
+        /** Counted down when a {@code close()} returns: {@code p4.waitClose()} waits for it (B6). */
+        final CountDownLatch closed = new CountDownLatch(1);
         volatile String createThread = "-", eventThread = "-";
+        /** {@code System.nanoTime()} when the first {@code handleEvent} began and when the last one returned. */
+        volatile long firstEvent, lastResult;
+
+        /** The time from the start of the first {@code handleEvent}, when CC:T's 7 s budget starts. */
+        String ms(long nanos) {
+            return String.format("%.1f ms", (nanos - firstEvent) / 1e6);
+        }
+
+        String closeText() {
+            return closeCalls.stream().map(c -> c.thread() + " at " + ms(c.at())
+                + (c.inEvent() ? " during handleEvent" : "")).collect(Collectors.joining(", "));
+        }
+    }
+
+    /** A {@code close()}: its thread, whether {@code handleEvent} was running, and its {@code System.nanoTime()}. */
+    record Close(String thread, boolean inEvent, long at) {
+        boolean fromMonitor() {
+            return thread.startsWith("ComputerCraft-Computer-Monitor-");
+        }
     }
 
     static ILuaMachine.Factory recording(ILuaMachine.Factory inner, AtomicReference<Recorder> current) {
@@ -1248,7 +1837,15 @@ public final class MachineSpecs {
                 @Override
                 public MachineResult handleEvent(String name, Object[] args) {
                     rec.eventThread = Thread.currentThread().getName();
-                    MachineResult r = m.handleEvent(name, args);
+                    if (rec.firstEvent == 0) rec.firstEvent = System.nanoTime();
+                    rec.inEvent.incrementAndGet();
+                    MachineResult r;
+                    try {
+                        r = m.handleEvent(name, args);
+                    } finally {
+                        rec.inEvent.decrementAndGet();
+                    }
+                    rec.lastResult = System.nanoTime();
                     rec.results.add(r);
                     return r;
                 }
@@ -1260,17 +1857,51 @@ public final class MachineSpecs {
 
                 @Override
                 public void close() {
+                    rec.closeCalls.add(new Close(Thread.currentThread().getName(), rec.inEvent.get() > 0,
+                        System.nanoTime()));
                     rec.closes.incrementAndGet();
-                    m.close();
+                    try {
+                        m.close();
+                    } finally {
+                        rec.closed.countDown();
+                    }
                 }
             };
         };
     }
 
+    /**
+     * B6's API {@code p4}. {@code p4.waitClose()} keeps the worker inside {@code handleEvent} until a {@code close()}
+     * has returned, so the Monitor's {@code close()} comes while the resume runs. Public, so CC:T finds the method.
+     */
+    public static final class P4API implements ILuaAPI {
+        private final Recorder rec;
+
+        P4API(Recorder rec) {
+            this.rec = rec;
+        }
+
+        @Override
+        public String[] getNames() {
+            return new String[]{ "p4" };
+        }
+
+        /** Returns once the recorder has seen a {@code close()} return, or after 5 s. */
+        @LuaFunction
+        public final void waitClose() {
+            try {
+                if (!rec.closed.await(5, TimeUnit.SECONDS)) System.out.println("p4.waitClose: no close() in 5 s");
+            } catch (InterruptedException e) {
+                System.out.println("p4.waitClose: interrupted");
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     static void optionB(ILuaMachine.Factory luajit) throws Exception {
-        // Above the worst case of the waits below (5 drives of at most 20 s, and 2 s in B3), so that a condition that
-        // is never met is reported as a FAIL of its check, not as a halt.
-        ScheduledFuture<?> dog = watchdog("Option B", 120);
+        // Above the worst case of the waits below (7 drives of at most 20 s, and 3 s in B3: 143 s), so that a
+        // condition that is never met is reported as a FAIL of its check, not as a halt.
+        ScheduledFuture<?> dog = watchdog("Option B", 180);
         AtomicReference<String> bios = new AtomicReference<>(G1_BIOS);
         AtomicReference<Recorder> current = new AtomicReference<>(new Recorder());
         GlobalEnvironment global = new GlobalEnvironment() {
@@ -1401,19 +2032,48 @@ public final class MachineSpecs {
             optionResult("B4", "queued events", p, "results " + kinds + ", last " + last.show() + "; close() called "
                 + rec4.closes.get() + " time(s)");
 
-            // B3: the context closes in time.
-            computer.shutdown();
-            computer2.shutdown();
-            computer4.shutdown();
-            for (int i = 0; i < 20 && (computer.isOn() || computer2.isOn() || computer4.isOn()); i++) {
-                computer.tick();
-                computer2.tick();
-                computer4.tick();
+            // B5: a loop that catches the soft abort runs into CC:T's hard abort, 8.5 s into the unit (P4, D43).
+            Recorder rec5 = new Recorder();
+            current.set(rec5);
+            bios.set("while true do pcall(function() while true do end end) end\n");
+            Terminal term5 = new Terminal(51, 19, false);
+            Computer computer5 = new Computer(ctx, computerEnv, term5, 3);
+            computer5.turnOn();
+            // CC:T writes the screen only after handleEvent returns (CE:552-556): wait for line 1, as B2 does.
+            drive(computer5, mainThread, () -> rec5.results.contains(MachineResult.TIMEOUT)
+                && !term5.getLine(1).toString().isBlank());
+            Close monitor = rec5.closeCalls.stream().filter(Close::fromMonitor).findFirst().orElse(null);
+            optionResult("B5", "p4_runaway", p4Problems(rec5, term5), p4Detail(rec5) + "; printed, not required "
+                + "(F63): a close() from the Monitor " + (monitor == null ? "did not come"
+                : "came, " + (monitor.inEvent() ? "during" : "after") + " handleEvent"));
+
+            // B6: p4.waitClose() holds the worker in handleEvent after the soft abort, so the Monitor's close() at
+            // the hard abort comes while the resume runs.
+            Recorder rec6 = new Recorder();
+            current.set(rec6);
+            bios.set("while true do pcall(function() while true do end end) p4.waitClose() end\n");
+            Terminal term6 = new Terminal(51, 19, false);
+            Computer computer6 = new Computer(ctx, computerEnv, term6, 4);
+            computer6.addApi(new P4API(rec6));
+            computer6.turnOn();
+            drive(computer6, mainThread, () -> rec6.results.contains(MachineResult.TIMEOUT)
+                && !term6.getLine(1).toString().isBlank());
+            p = p4Problems(rec6, term6);
+            if (rec6.closeCalls.stream().noneMatch(c -> c.fromMonitor() && c.inEvent())) {
+                p.add("no close() from ComputerCraft-Computer-Monitor-* while handleEvent was running");
+            }
+            optionResult("B6", "p4_close_during_event", p, p4Detail(rec6));
+
+            // B3: the context closes in time; true also shows that no worker was abandoned (F47).
+            List<Computer> all = List.of(computer, computer2, computer4, computer5, computer6);
+            for (Computer c : all) c.shutdown();
+            for (int i = 0; i < 20 && all.stream().anyMatch(Computer::isOn); i++) {
+                for (Computer c : all) c.tick();
                 Thread.sleep(50);
             }
-            boolean closed = ctx.close(1, TimeUnit.SECONDS);
-            optionResult("B3", "context closes", closed ? List.of() : List.of("ctx.close(1, SECONDS) returned false"),
-                "ctx.close(1, SECONDS) = " + closed);
+            boolean closed = ctx.close(2, TimeUnit.SECONDS);
+            optionResult("B3", "context closes", closed ? List.of() : List.of("ctx.close(2, SECONDS) returned false"),
+                "ctx.close(2, SECONDS) = " + closed);
         } finally {
             dog.cancel(false);
         }
@@ -1427,6 +2087,22 @@ public final class MachineSpecs {
             mainThread.tick();
             Thread.sleep(20);
         }
+    }
+
+    /** B5's and B6's common checks: one {@code TIMEOUT}, and the screen CC:T shows for it (a prompt abort, F47). */
+    static List<String> p4Problems(Recorder rec, Terminal term) {
+        List<String> p = new ArrayList<>();
+        List<String> kinds = rec.results.stream().map(r -> step(r).kind()).toList();
+        if (!kinds.equals(List.of("TIMEOUT"))) p.add("results " + kinds);
+        String line0 = term.getLine(0).toString().stripTrailing(), line1 = term.getLine(1).toString().stripTrailing();
+        if (!line0.equals("Error running computer")) p.add("terminal line 0 '" + esc(line0) + "'");
+        if (!line1.equals(TOO_LONG)) p.add("terminal line 1 '" + esc(line1) + "'");
+        return p;
+    }
+
+    static String p4Detail(Recorder rec) {
+        return "results " + rec.results.stream().map(r -> step(r).kind()).toList() + ", the last at "
+            + rec.ms(rec.lastResult) + " on " + rec.eventThread + "; close() calls: " + rec.closeText();
     }
 
     static void optionResult(String id, String name, List<String> problems, String detail) {
