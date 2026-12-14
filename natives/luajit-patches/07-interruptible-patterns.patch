@@ -1,25 +1,169 @@
-CCLuaJIT patch 07: interruptible C pattern matching (and table.sort, plain find)
+CCLuaJIT patch 07: interruptible C library loops (pattern matching,
+table.sort, plain find, the parser, the tostring and pairs fallbacks,
+string.format, string.char, math.min/max, table.concat, table.insert,
+unpack, __concat calls)
 Gate: -DLUAJIT_ENABLE_INTERRUPT (needs patch 01). Applies on top of 01-06.
 
 - lib_string.c: match() (every backtracking step), the max_expand and
   matchbalance scan loops poll G(L)->intr (the flag set by luaJIT_interrupt()).
+  max_expand() polls once per char when the item is a set ([...]), because
+  it scans the whole set for each char; otherwise once per 4096 bytes.
+  string.char() polls before each argument conversion: a numeric string
+  converts in O(length), and one call takes up to about 29,000 arguments.
+  It takes its buffer (G->tmpbuf) only after the conversions.
   lib_table.c: table.sort's partition loops poll it too (adversarial inputs
-  make the quicksort O(n^2) without any Lua code running).
+  make the quicksort O(n^2) without any Lua code running). table.insert(t,
+  pos, v) polls before each slot it moves: the border (#t) can lie far out
+  in the hash part.
+- lib_math.c: math.min() and math.max() poll before each argument
+  conversion, as string.char() does.
+- lj_buf.c: lj_buf_puttab() (table.concat) polls before each element. A
+  number with a large exponent costs about 25 us (patch 05's round trip),
+  and one call can take millions of elements.
+  lj_ffrecord.c: table.concat is not compiled (the recorder stitches, stops
+  or aborts the trace), because a trace cannot poll.
+- lj_meta.c: lj_meta_cat() polls before each __concat call. One
+  concatenation makes up to 197 metamethod calls, and a C __concat runs no
+  bytecode. It sets L->top first: the VM does not set it for BC_CAT.
+- lj_lex.c, lj_parse.c: the parser polls once per token (lex_scan), once per
+  reader call (lex_more) and once per entry of the O(n^2) goto/label fixup at
+  the end of a scope (gola_fixup). The parser runs no bytecode, and crafted
+  sources make it slow without limit (labels, 'or' chains).
+  lib_base.c: load(string) re-raises a run-time error from the parse (the
+  hook's error, or a Lua stack overflow in the parser), as Cobalt does for
+  the hook's error; syntax and memory errors still return nil and the
+  message. load(function) still returns nil and the message.
+  Both forms re-raise an abort error (LUAJIT_ERRABORT, luaJIT_abort(),
+  patch 01) as it is. tostring() and pairs()/ipairs() poll first in their C
+  fallbacks: a metamethod that is the function itself (__tostring =
+  tostring) makes them tail-call themselves with no bytecode. unpack() polls
+  before each lookup: a lookup can walk a long hash chain (number keys with
+  one hash). After a poll it checks its stack room again.
 - lj_dispatch.c: lj_dispatch_intrpoll() runs the installed count hook from
   inside the C function, in a protected C frame (lj_vm_cpcall): the hook can
   raise an error (re-thrown in the C function, like "pattern too complex";
+  an abort error, patch 01, is caught by the outermost pcall of the C frame;
   xpcall handlers are skipped as for other hook errors, patch 02), cannot
-  yield (lua_isyieldable() == 0, lua_yield() raises an error), may call
-  lua_sethook/luaJIT_interrupt, run the GC and grow the Lua stack.
-  A hook that defers a request re-arms it with luaJIT_interrupt(); the next
-  LJ_INTR_CSKIP (4096) polls from C are then skipped. Never runs on a trace.
+  yield (lua_isyieldable() == 0, lua_yield() raises an error), and may call
+  lua_sethook/luaJIT_interrupt and grow the Lua stack. A hook that returns
+  normally must not run the GC or use G->tmpbuf: string.format and
+  table.concat keep their output in G->tmpbuf across their polls. No poll
+  is skipped: the next poll runs the hook whenever G(L)->intr is set.
+  Never runs on a trace.
 - lj_str.c: lj_str_find() (plain find; also called from JIT-compiled code and
   the recorder, where polling is impossible) switches from memchr/memcmp to
   the Two-Way algorithm after a work budget: worst case O(n+m) instead of
   O(n*m); typical searches are unchanged.
+- lj_strfmt.c: lj_strfmt_putarg() (string.format) polls before each
+  conversion. A C __tostring (table.concat, table.maxn, pcall) or a slow
+  number conversion runs no bytecode, and one format call takes up to
+  about 29,000 arguments.
 
+diff --git a/src/lib_base.c b/src/lib_base.c
+index 4d728f7..c5ad70e 100644
+--- a/src/lib_base.c
++++ b/src/lib_base.c
+@@ -89,8 +89,11 @@ LJLIB_ASM(next)			LJLIB_REC(.)
+ #if LJ_52 || LJ_HASFFI
+ static int ffh_pairs(lua_State *L, MMS mm)
+ {
+-  TValue *o = lj_lib_checkany(L, 1);
+-  cTValue *mo = lj_meta_lookup(L, o, mm);
++  TValue *o;
++  cTValue *mo;
++  lj_intr_poll(L);  /* CC: __pairs = pairs tail-calls itself and runs no bytecode. */
++  o = lj_lib_checkany(L, 1);
++  mo = lj_meta_lookup(L, o, mm);
+   if ((LJ_52 || tviscdata(o)) && !tvisnil(mo)) {
+     L->top = o+1;  /* Only keep one argument. */
+     copyTV(L, L->base-1-LJ_FR2, mo);  /* Replace callable. */
+@@ -240,7 +243,19 @@ LJLIB_CF(unpack)
+   if (nu >= LUAI_MAXCSTACK || !lua_checkstack(L, n))
+     lj_err_caller(L, LJ_ERR_UNPACK);
+   do {
+-    cTValue *tv = lj_tab_getint(t, i);
++    cTValue *tv;
++#ifdef LUAJIT_ENABLE_INTERRUPT
++    if (LJ_UNLIKELY(G(L)->intr)) {
++      /* CC: poll before a lookup. A lookup can walk a long hash chain
++      ** (number keys with one hash). L->top is re-read after the poll. A
++      ** hook that runs the GC (against I21) can shrink the stack below the
++      ** room that lua_checkstack() made, so that room is checked again.
++      */
++      lj_intr_poll(L);
++      lj_state_checkstack(L, (MSize)(e - i));  /* Room for e-i+1 values. */
++    }
++#endif
++    tv = lj_tab_getint(t, i);
+     if (tv) {
+       copyTV(L, L->top++, tv);
+     } else {
+@@ -330,8 +345,10 @@ LJLIB_ASM(tonumber)		LJLIB_REC(.)
+ 
+ LJLIB_ASM(tostring)		LJLIB_REC(.)
+ {
+-  TValue *o = lj_lib_checkany(L, 1);
++  TValue *o;
+   cTValue *mo;
++  lj_intr_poll(L);  /* CC: __tostring = tostring tail-calls itself and runs no bytecode. */
++  o = lj_lib_checkany(L, 1);
+   L->top = o+1;  /* Only keep one argument. */
+   if (!tvisnil(mo = lj_meta_lookup(L, o, MM_tostring))) {
+     copyTV(L, L->base-1-LJ_FR2, mo);  /* Replace callable. */
+@@ -438,11 +455,24 @@ LJLIB_CF(load)
+     lua_settop(L, 4);  /* Ensure env arg exists. */
+     status = luaL_loadbufferx(L, s, len, name ? strdata(name) : s,
+ 			      mode ? strdata(mode) : NULL);
++#ifdef LUAJIT_ENABLE_INTERRUPT
++    /* CC: a run-time error raised during the parse of a string (an error of
++    ** the interrupt hook, see lex_scan(), or a Lua stack overflow in the
++    ** parser) propagates, as on Cobalt for the hook's error. A syntax or
++    ** memory error still returns nil and the message.
++    */
++    if (status == LUA_ERRRUN || status == LUAJIT_ERRABORT)
++      lj_err_throw(L, status);
++#endif
+   } else {
+     lj_lib_checkfunc(L, 1);
+     lua_settop(L, 5);  /* Reserve a slot for the string from the reader. */
+     status = lua_loadx(L, reader_func, NULL, name ? strdata(name) : "=(load)",
+ 		       mode ? strdata(mode) : NULL);
++#ifdef LUAJIT_ENABLE_INTERRUPT
++    /* CC: an abort error (luaJIT_abort()) propagates from both forms. */
++    if (status == LUAJIT_ERRABORT) lj_err_throw(L, status);
++#endif
+   }
+   return load_aux(L, status, 4);
+ }
+diff --git a/src/lib_math.c b/src/lib_math.c
+index 2f59835..1f46024 100644
+--- a/src/lib_math.c
++++ b/src/lib_math.c
+@@ -16,6 +16,7 @@
+ #include "lj_err.h"
+ #include "lj_lib.h"
+ #include "lj_vm.h"
++#include "lj_dispatch.h"
+ #include "lj_prng.h"
+ 
+ /* ------------------------------------------------------------------------ */
+@@ -91,7 +92,13 @@ LJLIB_ASM(math_ldexp)		LJLIB_REC(.)
+ LJLIB_ASM(math_min)		LJLIB_REC(math_minmax IR_MIN)
+ {
+   int i = 0;
+-  do { lj_lib_checknumber(L, ++i); } while (L->base+i < L->top);
++  do {
++    /* CC: poll before each conversion. One call takes up to about 29,000
++    ** string arguments, and each conversion costs O(length).
++    */
++    lj_intr_poll(L);
++    lj_lib_checknumber(L, ++i);
++  } while (L->base+i < L->top);
+   return FFH_RETRY;
+ }
+ LJLIB_ASM_(math_max)		LJLIB_REC(math_minmax IR_MAX)
 diff --git a/src/lib_string.c b/src/lib_string.c
-index 78ebacd..866b4fb 100644
+index c3ddb36..6a008c9 100644
 --- a/src/lib_string.c
 +++ b/src/lib_string.c
 @@ -26,6 +26,7 @@
@@ -30,7 +174,32 @@ index 78ebacd..866b4fb 100644
  
  /* ------------------------------------------------------------------------ */
  
-@@ -160,6 +161,9 @@ typedef struct MatchState {
+@@ -65,13 +66,21 @@ LJLIB_ASM(string_byte)		LJLIB_REC(string_range 0)
+ LJLIB_ASM(string_char)		LJLIB_REC(.)
+ {
+   int i, nargs = (int)(L->top - L->base);
+-  char *buf = lj_buf_tmp(L, (MSize)nargs);
++  char *buf;
+   for (i = 1; i <= nargs; i++) {
+-    int32_t k = lj_lib_checkint(L, i);
++    int32_t k;
++    /* CC: poll before each conversion (as in math.min). The buffer is taken
++    ** after this loop, so no pointer into G->tmpbuf lives across a poll.
++    ** lj_lib_checkint() leaves the number in the argument slot.
++    */
++    lj_intr_poll(L);
++    k = lj_lib_checkint(L, i);
+     if (!checku8(k))
+       lj_err_arg(L, i, LJ_ERR_BADVAL);
+-    buf[i-1] = (char)k;
+   }
++  buf = lj_buf_tmp(L, (MSize)nargs);
++  for (i = 1; i <= nargs; i++)
++    buf[i-1] = (char)lj_lib_checkint(L, i);
+   setstrV(L, L->base-1-LJ_FR2, lj_str_new(L, buf, (size_t)nargs));
+   return FFH_RES(1);
+ }
+@@ -160,6 +169,9 @@ typedef struct MatchState {
    const char *src_end;  /* end (`\0') of source string */
    const char *p_end;  /* CC: end of pattern (patterns may contain '\0', as in Lua 5.2+) */
    lua_State *L;
@@ -40,7 +209,7 @@ index 78ebacd..866b4fb 100644
    int level;  /* total number of captures (finished or unfinished) */
    int depth;
    struct {
-@@ -170,6 +174,33 @@ typedef struct MatchState {
+@@ -170,6 +182,33 @@ typedef struct MatchState {
  
  #define L_ESC		'%'
  
@@ -74,7 +243,7 @@ index 78ebacd..866b4fb 100644
  static int check_capture(MatchState *ms, int l)
  {
    l -= '1';
-@@ -274,6 +305,7 @@ static const char *matchbalance(MatchState *ms, const char *s, const char *p)
+@@ -274,6 +313,7 @@ static const char *matchbalance(MatchState *ms, const char *s, const char *p)
      int e = *(p+1);
      int cont = 1;
      while (++s < ms->src_end) {
@@ -82,19 +251,23 @@ index 78ebacd..866b4fb 100644
        if (*s == e) {
  	if (--cont == 0) return s+1;
        } else if (*s == b) {
-@@ -288,8 +320,10 @@ static const char *max_expand(MatchState *ms, const char *s,
+@@ -288,8 +328,14 @@ static const char *max_expand(MatchState *ms, const char *s,
  			      const char *p, const char *ep)
  {
    ptrdiff_t i = 0;  /* counts maximum expand for item */
 -  while ((s+i)<ms->src_end && singlematch(uchar(*(s+i)), p, ep))
 +  while ((s+i)<ms->src_end && singlematch(uchar(*(s+i)), p, ep)) {
      i++;
-+    ms_poll_scan(ms, s+i);
++    if (*p == '[') {  /* CC: a set is scanned whole for each char. */
++      ms_poll(ms);
++    } else {
++      ms_poll_scan(ms, s+i);
++    }
 +  }
    /* keeps trying to match with the maximum repetitions */
    while (i>=0) {
      const char *res = match(ms, (s+i), ep+1);
-@@ -354,6 +388,7 @@ static const char *match(MatchState *ms, const char *s, const char *p)
+@@ -354,6 +400,7 @@ static const char *match(MatchState *ms, const char *s, const char *p)
  {
    if (++ms->depth > LJ_MAX_XLEVEL)
      lj_err_caller(ms->L, LJ_ERR_STRPATX);
@@ -102,7 +275,7 @@ index 78ebacd..866b4fb 100644
    init: /* using goto's to optimize tail recursion */
    if (p == ms->p_end) {  /* end of pattern: match succeeded */
      ms->depth--;
-@@ -496,6 +531,7 @@ static int str_find_aux(lua_State *L, int find)
+@@ -496,6 +543,7 @@ static int str_find_aux(lua_State *L, int find)
      int anchor = 0;
      if (*pstr == '^') { pstr++; anchor = 1; }
      ms.L = L;
@@ -110,7 +283,7 @@ index 78ebacd..866b4fb 100644
      ms.src_init = strdata(s);
      ms.src_end = strdata(s) + s->len;
      ms.p_end = strdata(p) + p->len;
-@@ -538,6 +574,7 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
+@@ -538,6 +586,7 @@ LJLIB_NOREG LJLIB_CF(string_gmatch_aux)
    const char *src = s + tvpos->u32.lo;
    MatchState ms;
    ms.L = L;
@@ -118,7 +291,7 @@ index 78ebacd..866b4fb 100644
    ms.src_init = s;
    ms.src_end = s + str->len;
    ms.p_end = p + pat->len;
-@@ -635,6 +672,7 @@ LJLIB_CF(string_gsub)
+@@ -635,6 +684,7 @@ LJLIB_CF(string_gsub)
      lj_err_arg(L, 3, LJ_ERR_NOSFT);
    luaL_buffinit(L, &b);
    ms.L = L;
@@ -127,7 +300,7 @@ index 78ebacd..866b4fb 100644
    ms.src_end = src+srcl;
    ms.p_end = pe;
 diff --git a/src/lib_table.c b/src/lib_table.c
-index 97ba284..bdc8c75 100644
+index f6f82d3..dfbad5a 100644
 --- a/src/lib_table.c
 +++ b/src/lib_table.c
 @@ -20,6 +20,7 @@
@@ -138,7 +311,25 @@ index 97ba284..bdc8c75 100644
  
  /* ------------------------------------------------------------------------ */
  
-@@ -230,12 +231,15 @@ static void auxsort(lua_State *L, int l, int u)
+@@ -86,9 +87,15 @@ LJLIB_CF(table_insert)		LJLIB_REC(.)
+       lj_err_caller(L, LJ_ERR_TABINS);
+     /* NOBARRIER: This just moves existing elements around. */
+     for (n = lj_lib_checkint(L, 2); i > n; i--) {
++      TValue *dst;
++      cTValue *src;
++      /* CC: poll before each slot. The border (#t) can lie far out in the
++      ** hash part, and each new key can rehash the table.
++      */
++      lj_intr_poll(L);
+       /* The set may invalidate the get pointer, so need to do it first! */
+-      TValue *dst = lj_tab_setint(L, t, i);
+-      cTValue *src = lj_tab_getint(t, i-1);
++      dst = lj_tab_setint(L, t, i);
++      src = lj_tab_getint(t, i-1);
+       if (src) {
+ 	copyTV(L, dst, src);
+       } else {
+@@ -230,12 +237,15 @@ static void auxsort(lua_State *L, int l, int u)
        while (lua_rawgeti(L, 1, ++i), sort_comp(L, -1, -2)) {
  	if (i>=u) lj_err_caller(L, LJ_ERR_TABSORT);
  	lua_pop(L, 1);  /* remove a[i] */
@@ -154,11 +345,40 @@ index 97ba284..bdc8c75 100644
        if (j<i) {
  	lua_pop(L, 3);  /* pop pivot, a[i], a[j] */
  	break;
+diff --git a/src/lj_buf.c b/src/lj_buf.c
+index 4bc1675..8404a24 100644
+--- a/src/lj_buf.c
++++ b/src/lj_buf.c
+@@ -13,6 +13,7 @@
+ #include "lj_str.h"
+ #include "lj_tab.h"
+ #include "lj_strfmt.h"
++#include "lj_dispatch.h"
+ 
+ /* -- Buffer management --------------------------------------------------- */
+ 
+@@ -243,8 +244,15 @@ SBuf *lj_buf_puttab(SBuf *sb, GCtab *t, GCstr *sep, int32_t i, int32_t e)
+   MSize seplen = sep ? sep->len : 0;
+   if (i <= e) {
+     for (;;) {
+-      cTValue *o = lj_tab_getint(t, i);
++      cTValue *o;
+       char *w;
++      /* CC: poll before each element (table.concat). One number with a
++      ** large exponent costs about 25 us (patch 05's round trip). sb is
++      ** G->tmpbuf, so a hook that returns normally must not use it or run
++      ** the GC. A trace never calls this function (recff_table_concat()).
++      */
++      lj_intr_poll(sbufL(sb));
++      o = lj_tab_getint(t, i);
+       if (!o) {
+       badtype:  /* Error: bad element type. */
+ 	sb->w = (char *)(intptr_t)i;  /* Store failing index. */
 diff --git a/src/lj_dispatch.c b/src/lj_dispatch.c
-index ccc8caf..8f55557 100644
+index 47d356d..fe34c07 100644
 --- a/src/lj_dispatch.c
 +++ b/src/lj_dispatch.c
-@@ -385,8 +385,10 @@ static void callhook(lua_State *L, int event, BCLine line)
+@@ -396,8 +396,10 @@ static void callhook(lua_State *L, int event, BCLine line)
      lua_Debug ar;
      lj_trace_abort(g);  /* Abort recording on any hook call. */
  #ifdef LUAJIT_ENABLE_INTERRUPT
@@ -170,31 +390,33 @@ index ccc8caf..8f55557 100644
  #endif
      ar.event = event;
      ar.currentline = line;
-@@ -409,6 +411,77 @@ static void callhook(lua_State *L, int event, BCLine line)
+@@ -441,6 +443,86 @@ static void callhook(lua_State *L, int event, BCLine line)
    }
  }
  
 +#ifdef LUAJIT_ENABLE_INTERRUPT
-+/* Polls from C to skip after a hook call that returned normally. */
-+#ifndef LJ_INTR_CSKIP
-+#define LJ_INTR_CSKIP		4096
-+#endif
-+
 +/* Protected part of lj_dispatch_intrpoll(). */
 +static TValue *intrpoll_cp(lua_State *L, lua_CFunction dummy, void *ud)
 +{
-+  UNUSED(dummy); UNUSED(ud);
++  UNUSED(dummy);
++  /* CC: a Lua frame on top (lj_meta_cat()) gets the PC that the VM saved in
++  ** its C frame, so that the hook sees the current line of that frame.
++  */
++  if (ud) setcframe_pc(cframe_raw(L->cframe), (const BCIns *)ud);
 +  callhook(L, LUA_HOOKCOUNT, -1);
 +  return NULL;
 +}
 +
 +/* Service a pending interrupt request (luaJIT_interrupt()) from inside a
-+** long-running C library function, e.g. pattern matching or table.sort.
-+** Called via lj_intr_poll()/lj_intr_pollg() when G(L)->intr is set and
-+** g->intrskip is zero.
++** long-running C library function or VM helper: pattern matching,
++** table.sort, the parser inside load() (lex_scan(), lex_more(),
++** gola_fixup()), the tostring and pairs fallbacks, string.format,
++** string.char, math.min/math.max, table.concat, table.insert, unpack and
++** the __concat calls of one concatenation (lj_meta_cat()).
++** Called via lj_intr_poll()/lj_intr_pollg() when G(L)->intr is set.
 +**
 +** The installed count hook is called exactly as at a bytecode boundary
-+** (event LUA_HOOKCOUNT, currentline -1, top frame = the C function), with
++** (event LUA_HOOKCOUNT, currentline -1, top frame = the poll's caller), with
 +** two differences:
 +** - It runs inside a protected C frame (lj_vm_cpcall), so the C function
 +**   below cannot be resumed after a yield: lua_isyieldable() returns 0 and
@@ -202,24 +424,26 @@ index ccc8caf..8f55557 100644
 +** - An error raised by the hook is re-thrown with lj_err_throw() in the
 +**   context of the C function. Like any other error raised by a library
 +**   function (e.g. "pattern too complex"), it unwinds the C function's
-+**   frames and is caught by the nearest pcall/xpcall/lua_pcall/resume.
-+**   Like errors from ordinary hooks (see lj_err_run()), it does not run
-+**   xpcall message handlers.
-+** A hook that cannot service a request here (e.g. a pause, which needs a
-+** yield) should re-arm it with luaJIT_interrupt(L) before returning. It is
-+** then presented again at the next bytecode boundary, where the count hook
-+** runs because luaJIT_interrupt() sets hookcount to 1. To keep a deferred
-+** request from calling the hook at every single poll, the next
-+** LJ_INTR_CSKIP polls from C after a normal return of the hook are skipped
-+** (a few microseconds of matching; the count hook at the next bytecode
-+** boundary resets the counter). A new request from another thread is
-+** therefore seen after at most LJ_INTR_CSKIP further polls.
++**   frames and is caught by the nearest pcall/xpcall/lua_pcall/resume. An
++**   abort error (LUAJIT_ERRABORT, luaJIT_abort(), patch 01) is caught by the
++**   outermost pcall/xpcall of the C frame instead. Like errors from ordinary
++**   hooks (see lj_err_run()), it does not run xpcall message handlers.
++** No poll is skipped: the next poll calls the hook whenever G(L)->intr is
++** set, so a request that arrives while the hook runs is served at the next
++** poll. A hook that re-arms with luaJIT_interrupt(L) and returns normally is
++** called again at the next poll, and at the next bytecode boundary (where
++** the count hook runs because luaJIT_interrupt() sets hookcount to 1).
 +**
 +** Safety: the caller must be C code running on behalf of the interpreter
-+** (a lua_CFunction or a fast function fallback), not a C helper called by a
-+** JIT-compiled trace. The hook may reallocate the Lua stack and run the GC,
-+** so the caller must not hold pointers into the Lua stack across the call.
-+** L->top is preserved.
++** (a lua_CFunction, a fast function fallback, or a VM helper that sets
++** L->top first, as lj_meta_cat() does; the hook then sees the PC that the
++** VM saved for the Lua frame on top). On a JIT-compiled trace the call
++** does nothing. The hook may reallocate the Lua stack, so the caller must
++** not hold pointers into the Lua stack across the call; L->top is
++** preserved. A hook that returns normally must not run the GC or use
++** G->tmpbuf: string.format (lj_strfmt_putarg()) and table.concat
++** (lj_buf_puttab()) keep their output in G->tmpbuf across their polls.
++** A hook that raises an error may do both.
 +*/
 +void LJ_FASTCALL lj_dispatch_intrpoll(lua_State *L)
 +{
@@ -234,13 +458,18 @@ index ccc8caf..8f55557 100644
 +    uint8_t oldh = hook_save(g);
 +    int status;
 +    g->hookcount = g->hookcstart;
-+    status = lj_vm_cpcall(L, NULL, NULL, intrpoll_cp);
++    status = lj_vm_cpcall(L, NULL, curr_funcisL(L) ?
++      (void *)(uintptr_t)cframe_pc(cframe_raw(L->cframe)) : NULL, intrpoll_cp);
 +    if (LJ_UNLIKELY(status)) {
 +      hook_restore(g, oldh);
 +      lj_err_throw(L, status);  /* Error object is at L->top-1. */
 +    }
 +    L->top = restorestack(L, top);
-+    g->intrskip = LJ_INTR_CSKIP;
++    /* CC: no skip after a normal return. A skip would delay a request that
++    ** arrived while the hook ran, and in a C loop each skipped poll can
++    ** follow a whole callee call (a C __tostring in string.format).
++    */
++    g->intrskip = 0;
 +  }
 +}
 +#endif
@@ -249,7 +478,7 @@ index ccc8caf..8f55557 100644
  
  /* Calculate number of used stack slots in the current frame. */
 diff --git a/src/lj_dispatch.h b/src/lj_dispatch.h
-index 774bc4d..baf590c 100644
+index 9baf762..daf2a46 100644
 --- a/src/lj_dispatch.h
 +++ b/src/lj_dispatch.h
 @@ -144,6 +144,17 @@ LJ_FUNCA void LJ_FASTCALL lj_dispatch_stitch(jit_State *J, const BCIns *pc);
@@ -270,11 +499,112 @@ index 774bc4d..baf590c 100644
  #if LJ_HASFFI && !defined(_BUILDVM_H)
  /* Save/restore errno and GetLastError() around hooks, exits and recording. */
  #include <errno.h>
+diff --git a/src/lj_ffrecord.c b/src/lj_ffrecord.c
+index 06f8657..c4f049d 100644
+--- a/src/lj_ffrecord.c
++++ b/src/lj_ffrecord.c
+@@ -1448,6 +1448,12 @@ static void LJ_FASTCALL recff_table_insert(jit_State *J, RecordFFData *rd)
+ 
+ static void LJ_FASTCALL recff_table_concat(jit_State *J, RecordFFData *rd)
+ {
++#ifdef LUAJIT_ENABLE_INTERRUPT
++  /* CC: lj_buf_puttab() polls in its loop, which it cannot do on a trace.
++  ** So table.concat runs from the interpreter: stitch, or stop the trace.
++  */
++  recff_nyiu(J, rd);
++#else
+   TRef tab = J->base[0];
+   if (tref_istab(tab)) {
+     TRef sep = !tref_isnil(J->base[1]) ?
+@@ -1463,6 +1469,7 @@ static void LJ_FASTCALL recff_table_concat(jit_State *J, RecordFFData *rd)
+     J->base[0] = emitir(IRTG(IR_BUFSTR, IRT_STR), tr, hdr);
+   }  /* else: Interpreter will throw. */
+   UNUSED(rd);
++#endif
+ }
+ 
+ static void LJ_FASTCALL recff_table_new(jit_State *J, RecordFFData *rd)
+diff --git a/src/lj_lex.c b/src/lj_lex.c
+index a585cb5..0458302 100644
+--- a/src/lj_lex.c
++++ b/src/lj_lex.c
+@@ -26,6 +26,7 @@
+ #include "lj_char.h"
+ #include "lj_strscan.h"
+ #include "lj_strfmt.h"
++#include "lj_dispatch.h"
+ 
+ /* Lua lexer token names. */
+ static const char *const tokennames[] = {
+@@ -46,7 +47,9 @@ TKDEF(TKSTR1, TKSTR2)
+ static LJ_NOINLINE LexChar lex_more(LexState *ls)
+ {
+   size_t sz;
+-  const char *p = ls->rfunc(ls->L, ls->rdata, &sz);
++  const char *p;
++  lj_intr_poll(ls->L);  /* CC: once per reader call, see lex_scan(). */
++  p = ls->rfunc(ls->L, ls->rdata, &sz);
+   if (p == NULL || sz == 0) return LEX_EOF;
+   if (sz >= LJ_MAX_BUF) {
+     if (sz != ~(size_t)0) lj_err_mem(ls->L);
+@@ -290,6 +293,17 @@ static void lex_string(LexState *ls, TValue *tv)
+ /* Get next lexical token. */
+ static LexToken lex_scan(LexState *ls, TValue *tv)
+ {
++  /* CC: poll for interrupt requests (luaJIT_interrupt()) once per token.
++  ** The parser runs no bytecode, so the count hook never runs during a
++  ** load(). The parser's work per token is bounded, but some constructs
++  ** make it large (a label check scans up to LJ_MAX_VSTACK entries, an
++  ** 'or' chain walks its whole jump list), so one load() of a crafted
++  ** source can run for minutes. lex_more() also polls once per reader
++  ** call: a C function as the reader (math.random) feeds one endless
++  ** token and runs no bytecode either. A hook error unwinds the parser
++  ** like a syntax error. See lj_dispatch_intrpoll() for the rules.
++  */
++  lj_intr_poll(ls->L);
+   lj_buf_reset(&ls->sb);
+   for (;;) {
+     if (lj_char_isident(ls->c)) {
+diff --git a/src/lj_meta.c b/src/lj_meta.c
+index 1e7262a..f76f23b 100644
+--- a/src/lj_meta.c
++++ b/src/lj_meta.c
+@@ -22,6 +22,8 @@
+ #include "lj_strscan.h"
+ #include "lj_strfmt.h"
+ #include "lj_lib.h"
++#include "lj_state.h"
++#include "lj_dispatch.h"
+ 
+ /* -- Metamethod handling ------------------------------------------------- */
+ 
+@@ -242,7 +244,20 @@ TValue *lj_meta_cat(lua_State *L, TValue *top, int left)
+   do {
+     if (!(tvisstr(top) || tvisnumber(top) || tvisbuf(top)) ||
+ 	!(tvisstr(top-1) || tvisnumber(top-1) || tvisbuf(top-1))) {
+-      cTValue *mo = lj_meta_lookup(L, top-1, MM_concat);
++      cTValue *mo;
++#ifdef LUAJIT_ENABLE_INTERRUPT
++      if (LJ_UNLIKELY(G(L)->intr)) {
++	/* CC: poll before each __concat call. One concatenation makes up to
++	** 197 calls, and a C __concat runs no bytecode. The VM does not set
++	** L->top for BC_CAT, and the hook may reallocate the stack.
++	*/
++	ptrdiff_t ofs = savestack(L, top);
++	if (!fromc) L->top = curr_topL(L);
++	lj_intr_poll(L);
++	top = restorestack(L, ofs);
++      }
++#endif
++      mo = lj_meta_lookup(L, top-1, MM_concat);
+       if (tvisnil(mo)) {
+ 	mo = lj_meta_lookup(L, top, MM_concat);
+ 	if (tvisnil(mo)) {
 diff --git a/src/lj_obj.h b/src/lj_obj.h
-index 3285cee..aaee8d7 100644
+index da967cf..72d273c 100644
 --- a/src/lj_obj.h
 +++ b/src/lj_obj.h
-@@ -651,6 +651,7 @@ typedef struct global_State {
+@@ -652,6 +652,7 @@ typedef struct global_State {
    GCupval uvhead;	/* Head of double-linked list of all open upvalues. */
    int32_t hookcount;	/* Instruction hook countdown. */
    int32_t hookcstart;	/* Start count for instruction hook counter. */
@@ -282,8 +612,31 @@ index 3285cee..aaee8d7 100644
    lua_Hook hookf;	/* Hook function. */
    lua_CFunction wrapf;	/* Wrapper for C function calls. */
    lua_CFunction panic;	/* Called as a last resort for errors. */
+diff --git a/src/lj_parse.c b/src/lj_parse.c
+index da68c68..57e67f8 100644
+--- a/src/lj_parse.c
++++ b/src/lj_parse.c
+@@ -27,6 +27,7 @@
+ #include "lj_parse.h"
+ #include "lj_vm.h"
+ #include "lj_vmevent.h"
++#include "lj_dispatch.h"
+ 
+ /* CC: `goto` stays a contextual keyword (as in Cobalt/CC:Tweaked) even with LUAJIT_ENABLE_LUA52COMPAT,
+ ** so programs using goto as a function/field name keep compiling. */
+@@ -1239,6 +1240,10 @@ static void gola_fixup(LexState *ls, FuncScope *bl)
+   VarInfo *ve = ls->vstack + ls->vtop;
+   for (; v < ve; v++) {
+     GCstr *name = strref(v->name);
++    /* CC: this loop is O(n^2) for a scope with n labels and reads no token,
++    ** so poll here too (see lex_scan()).
++    */
++    lj_intr_poll(ls->L);
+     if (name != NULL) {  /* Only consider remaining valid gotos/labels. */
+       if (gola_islabel(v)) {
+ 	VarInfo *vg;
 diff --git a/src/lj_str.c b/src/lj_str.c
-index cfdaec6..2a84d85 100644
+index 2ece8ee..be4b666 100644
 --- a/src/lj_str.c
 +++ b/src/lj_str.c
 @@ -38,7 +38,86 @@ int32_t LJ_FASTCALL lj_str_cmp(GCstr *a, GCstr *b)
@@ -394,3 +747,31 @@ index cfdaec6..2a84d85 100644
        }
      }
    }
+diff --git a/src/lj_strfmt.c b/src/lj_strfmt.c
+index 7b441f6..a0afba7 100644
+--- a/src/lj_strfmt.c
++++ b/src/lj_strfmt.c
+@@ -20,6 +20,7 @@
+ #include "lj_ctype.h"
+ #endif
+ #include "lj_lib.h"
++#include "lj_dispatch.h"
+ 
+ /* -- Format parser ------------------------------------------------------- */
+ 
+@@ -379,7 +380,14 @@ int lj_strfmt_putarg(lua_State *L, SBuf *sb, int arg, int retry)
+       lj_err_callerv(L, LJ_ERR_STRFMT,
+ 		     strdata(lj_str_new(L, fs.str, fs.len)));
+     } else {
+-      TValue *o = &L->base[arg++];
++      TValue *o;
++      /* CC: poll before each conversion. A C __tostring or a slow number
++      ** conversion runs no bytecode, so no count hook runs between them.
++      ** The hook may reallocate the stack, so o is taken after the poll.
++      ** sb is G->tmpbuf: a hook that returns normally must not use it or run the GC.
++      */
++      lj_intr_poll(L);
++      o = &L->base[arg++];
+       if (arg > narg)
+ 	lj_err_arg(L, arg, LJ_ERR_NOVAL);
+       switch (STRFMT_TYPE(sf)) {

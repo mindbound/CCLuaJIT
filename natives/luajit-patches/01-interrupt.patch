@@ -1,5 +1,5 @@
 diff --git a/src/Makefile b/src/Makefile
-index 99642be..8b59b1a 100644
+index 0b8c04f..78fbce8 100644
 --- a/src/Makefile
 +++ b/src/Makefile
 @@ -100,6 +100,10 @@ XCFLAGS=
@@ -13,11 +13,58 @@ index 99642be..8b59b1a 100644
  # Disable the JIT compiler, i.e. turn LuaJIT into a pure interpreter.
  #XCFLAGS+= -DLUAJIT_DISABLE_JIT
  #
+diff --git a/src/Makefile.dep b/src/Makefile.dep
+index e10a6b2..5630957 100644
+--- a/src/Makefile.dep
++++ b/src/Makefile.dep
+@@ -5,7 +5,7 @@ lib_base.o: lib_base.c lua.h luaconf.h lauxlib.h lualib.h lj_obj.h \
+  lj_def.h lj_arch.h lj_gc.h lj_err.h lj_errmsg.h lj_debug.h lj_buf.h \
+  lj_str.h lj_tab.h lj_meta.h lj_state.h lj_frame.h lj_bc.h lj_ctype.h \
+  lj_cconv.h lj_ff.h lj_ffdef.h lj_dispatch.h lj_jit.h lj_ir.h lj_char.h \
+- lj_strscan.h lj_strfmt.h lj_lib.h lj_libdef.h
++ lj_strscan.h lj_strfmt.h lj_lib.h lj_libdef.h luajit.h
+ lib_bit.o: lib_bit.c lua.h luaconf.h lauxlib.h lualib.h lj_obj.h lj_def.h \
+  lj_arch.h lj_err.h lj_errmsg.h lj_buf.h lj_gc.h lj_str.h lj_strscan.h \
+  lj_strfmt.h lj_ctype.h lj_cdata.h lj_cconv.h lj_carith.h lj_ff.h \
+@@ -113,7 +113,7 @@ lj_dispatch.o: lj_dispatch.c lj_obj.h lua.h luaconf.h lj_def.h lj_arch.h \
+ lj_err.o: lj_err.c lj_obj.h lua.h luaconf.h lj_def.h lj_arch.h lj_err.h \
+  lj_errmsg.h lj_debug.h lj_str.h lj_func.h lj_state.h lj_frame.h lj_bc.h \
+  lj_ff.h lj_ffdef.h lj_trace.h lj_jit.h lj_ir.h lj_dispatch.h \
+- lj_traceerr.h lj_vm.h lj_strfmt.h
++ lj_traceerr.h lj_vm.h lj_strfmt.h luajit.h
+ lj_ffrecord.o: lj_ffrecord.c lj_obj.h lua.h luaconf.h lj_def.h lj_arch.h \
+  lj_err.h lj_errmsg.h lj_buf.h lj_gc.h lj_str.h lj_tab.h lj_frame.h \
+  lj_bc.h lj_ff.h lj_ffdef.h lj_ir.h lj_jit.h lj_ircall.h lj_iropt.h \
+diff --git a/src/lib_base.c b/src/lib_base.c
+index 5ecc167..4d728f7 100644
+--- a/src/lib_base.c
++++ b/src/lib_base.c
+@@ -36,6 +36,9 @@
+ #include "lj_strscan.h"
+ #include "lj_strfmt.h"
+ #include "lj_lib.h"
++#ifdef LUAJIT_ENABLE_INTERRUPT
++#include "luajit.h"
++#endif
+ 
+ /* -- Base library: checks ------------------------------------------------ */
+ 
+@@ -656,6 +659,10 @@ LJ_FUNCA_NORET void LJ_FASTCALL lj_ffh_coroutine_wrap_err(lua_State *L,
+ void LJ_FASTCALL lj_ffh_coroutine_wrap_err(lua_State *L, lua_State *co)
+ {
+   co->top--; copyTV(L, L->top, co->top); L->top++;
++#ifdef LUAJIT_ENABLE_INTERRUPT
++  if (co->status == LUAJIT_ERRABORT)  /* Re-raise an abort error as it is. */
++    lj_err_throw(L, LUAJIT_ERRABORT);
++#endif
+   if (tvisstr(L->top-1))
+     lj_err_callermsg(L, strVdata(L->top-1));
+   else
 diff --git a/src/lj_dispatch.c b/src/lj_dispatch.c
-index b9748bb..ccc8caf 100644
+index 9879a95..47d356d 100644
 --- a/src/lj_dispatch.c
 +++ b/src/lj_dispatch.c
-@@ -339,6 +339,28 @@ LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
+@@ -347,6 +347,28 @@ LUA_API int lua_sethook(lua_State *L, lua_Hook func, int mask, int count)
    return 1;
  }
  
@@ -46,8 +93,13 @@ index b9748bb..ccc8caf 100644
  LUA_API lua_Hook lua_gethook(lua_State *L)
  {
    return G(L)->hookf;
-@@ -362,6 +384,10 @@ static void callhook(lua_State *L, int event, BCLine line)
+@@ -368,12 +390,36 @@ static void callhook(lua_State *L, int event, BCLine line)
+   global_State *g = G(L);
+   lua_Hook hookf = g->hookf;
    if (hookf && !hook_active(g)) {
++#ifdef LUAJIT_ENABLE_INTERRUPT
++    int extra = 0;  /* 1: the hook runs in the extra stack space. */
++#endif
      lua_Debug ar;
      lj_trace_abort(g);  /* Abort recording on any hook call. */
 +#ifdef LUAJIT_ENABLE_INTERRUPT
@@ -57,8 +109,131 @@ index b9748bb..ccc8caf 100644
      ar.event = event;
      ar.currentline = line;
      /* Top frame, nextframe = NULL. */
+     ar.i_ci = (int)((L->base-1) - tvref(L->stack));
++#ifdef LUAJIT_ENABLE_INTERRUPT
++    if (event == LUA_HOOKCOUNT &&
++	(mref(L->maxstack, char) - (char *)L->top) <=
++	(ptrdiff_t)(1+LUA_MINSTACK)*(ptrdiff_t)sizeof(TValue)) {
++      /* The count hook must not lose an interrupt to a failed stack check.
++      ** At the stack limit, the hook gets the extra stack space of an error
++      ** handler, not a stack overflow error. The interrupt stays armed while
++      ** the stack grows: if the growth raises an error (out of memory), the
++      ** hook runs at the next instruction, in the frame that catches it.
++      */
++      g->intr = 1;
++      g->hookcount = 1;
++      extra = lj_state_hookgrowstack(L, 1+LUA_MINSTACK);
++      g->hookcount = g->hookcstart;
++      g->intr = 0;
++    } else
++#endif
+     lj_state_checkstack(L, 1+LUA_MINSTACK);
+ #if LJ_HASPROFILE && !LJ_PROFILE_SIGPROF
+     lj_profile_hook_enter(g);
+@@ -387,6 +433,10 @@ static void callhook(lua_State *L, int event, BCLine line)
+     lj_profile_hook_leave(g);
+ #else
+     hook_leave(g);
++#endif
++#ifdef LUAJIT_ENABLE_INTERRUPT
++    if (extra)  /* The hook returned: take the extra stack space back. */
++      lj_state_hookrelimitstack(L);
+ #endif
+   }
+ }
+diff --git a/src/lj_err.c b/src/lj_err.c
+index d2cffb0..52fe75b 100644
+--- a/src/lj_err.c
++++ b/src/lj_err.c
+@@ -17,6 +17,9 @@
+ #include "lj_trace.h"
+ #include "lj_vm.h"
+ #include "lj_strfmt.h"
++#ifdef LUAJIT_ENABLE_INTERRUPT
++#include "luajit.h"
++#endif
+ 
+ /*
+ ** LuaJIT can either use internal or external frame unwinding:
+@@ -105,6 +108,49 @@ LJ_NOINLINE static void unwindstack(lua_State *L, TValue *top)
+   lj_state_relimitstack(L);
+ }
+ 
++#ifdef LUAJIT_ENABLE_INTERRUPT
++/* Find the pcall frame that catches an abort error (luaJIT_abort()).
++** frame is the innermost pcall or xpcall frame of the C frame cf. The
++** outermost pcall or xpcall frame of cf catches the error. The walk stops
++** at the first frame that does not belong to cf: below the base of a C
++** frame without a Lua frame (lua_cpcall), or at a C frame (lua_call), a
++** protected C frame (lua_pcall, the base of a coroutine) or an FFI
++** callback. The search phase of the external unwinder stops at the
++** innermost pcall frame of the same C frame, so both phases pick cf.
++*/
++static TValue *err_abortframe(lua_State *L, TValue *frame, void *cf)
++{
++  TValue *pf = frame, *bot = tvref(L->stack)+LJ_FR2;
++  int32_t nres = cframe_nres(cframe_raw(cf));
++  TValue *ctop = nres < 0 ? restorestack(L, -nres) : NULL;
++  frame = frame_prevd(frame);
++  while (frame > bot && !(ctop && frame < ctop)) {
++    switch (frame_typep(frame)) {
++    case FRAME_LUA:
++    case FRAME_LUAP:
++      frame = frame_prevl(frame);
++      break;
++    case FRAME_VARG:
++      frame = frame_prevd(frame);
++      break;
++    case FRAME_CONT:
++      if (frame_iscont_fficb(frame))
++	return pf;
++      frame = frame_prevd(frame);
++      break;
++    case FRAME_PCALL:
++    case FRAME_PCALLH:
++      pf = frame;
++      frame = frame_prevd(frame);
++      break;
++    default:  /* FRAME_C, FRAME_CP. */
++      return pf;
++    }
++  }
++  return pf;
++}
++#endif
++
+ /* Unwind until stop frame. Optionally cleanup frames. */
+ static void *err_unwind(lua_State *L, void *stopcf, int errcode)
+ {
+@@ -179,6 +225,10 @@ static void *err_unwind(lua_State *L, void *stopcf, int errcode)
+ 	  frame = frame_prevd(frame);
+ 	  break;
+ 	}
++#ifdef LUAJIT_ENABLE_INTERRUPT
++	if (errcode == LUAJIT_ERRABORT)
++	  frame = err_abortframe(L, frame, cf);
++#endif
+ 	g = G(L);
+ 	setgcref(g->cur_L, obj2gco(L));
+ 	if (frame_typep(frame) == FRAME_PCALL)
+@@ -1132,6 +1182,15 @@ LUA_API int lua_error(lua_State *L)
+   return 0;  /* unreachable */
+ }
+ 
++#ifdef LUAJIT_ENABLE_INTERRUPT
++/* Raise an abort error, see luajit.h. */
++LUA_API int luaJIT_abort(lua_State *L)
++{
++  lj_err_throw(L, LUAJIT_ERRABORT);
++  return 0;  /* unreachable */
++}
++#endif
++
+ LUALIB_API int luaL_argerror(lua_State *L, int narg, const char *msg)
+ {
+   err_argmsg(L, narg, msg);
 diff --git a/src/lj_obj.h b/src/lj_obj.h
-index d8b6964..3285cee 100644
+index f380c78..da967cf 100644
 --- a/src/lj_obj.h
 +++ b/src/lj_obj.h
 @@ -640,6 +640,7 @@ typedef struct global_State {
@@ -70,10 +245,10 @@ index d8b6964..3285cee 100644
    volatile int32_t vmstate;  /* VM state or current JIT code trace number. */
    GCRef mainthref;	/* Link to main thread. */
 diff --git a/src/lj_record.c b/src/lj_record.c
-index 3f25000..7a9c2de 100644
+index dc4ff40..80d522d 100644
 --- a/src/lj_record.c
 +++ b/src/lj_record.c
-@@ -669,6 +669,9 @@ static LoopEvent rec_itern(jit_State *J, BCReg ra, BCReg rb)
+@@ -690,6 +690,9 @@ static LoopEvent rec_itern(jit_State *J, BCReg ra, BCReg rb)
      IRRef ref = REF_FIRST + LJ_HASPROFILE;
  #ifdef LUAJIT_ENABLE_CHECKHOOK
      ref += 3;
@@ -83,7 +258,7 @@ index 3f25000..7a9c2de 100644
  #endif
      if (J->cur.nins > ref ||
         (LJ_HASPROFILE && J->cur.nins == ref && J->cur.ir[ref-1].o != IR_PROF)) {
-@@ -2898,6 +2901,24 @@ void lj_record_setup(jit_State *J)
+@@ -2925,6 +2928,24 @@ void lj_record_setup(jit_State *J)
      emitir(IRTGI(IR_EQ), tr, lj_ir_kint(J, 0));
    }
  #endif
@@ -108,11 +283,69 @@ index 3f25000..7a9c2de 100644
  }
  
  #undef IR
+diff --git a/src/lj_state.c b/src/lj_state.c
+index db7118e..69d65ab 100644
+--- a/src/lj_state.c
++++ b/src/lj_state.c
+@@ -169,6 +169,38 @@ int LJ_FASTCALL lj_state_cpgrowstack(lua_State *L, MSize need)
+   return lj_vm_cpcall(L, NULL, &need, cpgrowstack);
+ }
+ 
++#ifdef LUAJIT_ENABLE_INTERRUPT
++/* Grow the stack for the count hook (see callhook()). Called when the stack
++** has no room for need slots. Unlike lj_state_growstack(), it raises no stack
++** overflow error at the stack limit. It gives the hook the extra space of an
++** error handler (LJ_STACK_ERREX) and returns 1. After a normal return of the
++** hook, lj_state_hookrelimitstack() takes the space back. After an error,
++** lj_state_relimitstack() does, as for an error handler. Otherwise it returns
++** 0. It still raises an error if the allocator refuses the memory, or if the
++** stack already uses the extra space.
++*/
++int LJ_FASTCALL lj_state_hookgrowstack(lua_State *L, MSize need)
++{
++  if (L->stacksize + need >= LJ_STACK_MAX && L->stacksize <= LJ_STACK_MAXEX) {
++    resizestack(L, LJ_STACK_MAX + LJ_STACK_ERREX);  /* Might raise new error. */
++    lj_state_checkstack(L, need);  /* Only raises if top is beyond the limit. */
++    return 1;
++  }
++  lj_state_growstack(L, need);
++  return 0;
++}
++
++/* Take back the extra space that lj_state_hookgrowstack() gave the hook. The
++** stack then has the size it had before the hook, so every live frame fits.
++*/
++void LJ_FASTCALL lj_state_hookrelimitstack(lua_State *L)
++{
++  if (L->stacksize > LJ_STACK_MAXEX &&
++      L->top - tvref(L->stack) <= LJ_STACK_MAX)
++    resizestack(L, LJ_STACK_MAX);
++}
++#endif
++
+ /* Allocate basic stack for new state. */
+ static void stack_init(lua_State *L1, lua_State *L)
+ {
+diff --git a/src/lj_state.h b/src/lj_state.h
+index fb11541..94166dc 100644
+--- a/src/lj_state.h
++++ b/src/lj_state.h
+@@ -19,6 +19,10 @@ LJ_FUNC void lj_state_shrinkstack(lua_State *L, MSize used);
+ LJ_FUNCA void LJ_FASTCALL lj_state_growstack(lua_State *L, MSize need);
+ LJ_FUNC void LJ_FASTCALL lj_state_growstack1(lua_State *L);
+ LJ_FUNC int LJ_FASTCALL lj_state_cpgrowstack(lua_State *L, MSize need);
++#ifdef LUAJIT_ENABLE_INTERRUPT
++LJ_FUNC int LJ_FASTCALL lj_state_hookgrowstack(lua_State *L, MSize need);
++LJ_FUNC void LJ_FASTCALL lj_state_hookrelimitstack(lua_State *L);
++#endif
+ 
+ static LJ_AINLINE void lj_state_checkstack(lua_State *L, MSize need)
+ {
 diff --git a/src/lj_trace.c b/src/lj_trace.c
-index a5e316e..076a67e 100644
+index 24a1f7e..98fc65e 100644
 --- a/src/lj_trace.c
 +++ b/src/lj_trace.c
-@@ -928,9 +928,17 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
+@@ -942,9 +942,17 @@ int LJ_FASTCALL lj_trace_exit(jit_State *J, void *exptr)
    } else if (G(L)->gc.state == GCSatomic || G(L)->gc.state == GCSfinalize) {
      if (!(G(L)->hookmask & HOOK_GC))
        lj_gc_step(L);  /* Exited because of GC: drive GC forward. */
@@ -131,13 +364,26 @@ index a5e316e..076a67e 100644
    ERRNO_RESTORE
    switch (bc_op(*pc)) {
 diff --git a/src/luajit_rolling.h b/src/luajit_rolling.h
-index 2d04402..e4662eb 100644
+index f0b64f2..46b5981 100644
 --- a/src/luajit_rolling.h
 +++ b/src/luajit_rolling.h
-@@ -73,6 +73,16 @@ LUA_API void luaJIT_profile_stop(lua_State *L);
+@@ -73,6 +73,29 @@ LUA_API void luaJIT_profile_stop(lua_State *L);
  LUA_API const char *luaJIT_profile_dumpstack(lua_State *L, const char *fmt,
  					     int depth, size_t *len);
  
++/* Abort error. Raises the value at the top of the stack like lua_error(),
++** but with the status LUAJIT_ERRABORT and without calling a message handler.
++** Only available with -DLUAJIT_ENABLE_INTERRUPT builds. Never returns.
++** Of the pcall and xpcall frames between the error and the next C frame,
++** only the outermost one catches it, and returns false and the value.
++** Every C frame catches it as before: lua_pcall, lua_cpcall and lua_resume
++** return LUAJIT_ERRABORT, coroutine.resume returns false and the value (the
++** coroutine is dead), and coroutine.wrap raises it again with the same
++** status.
++*/
++#define LUAJIT_ERRABORT		7
++LUA_API int luaJIT_abort(lua_State *L);
++
 +/* Asynchronous interrupt request. Can be called from any thread or from a
 +** signal handler. Only available with -DLUAJIT_ENABLE_INTERRUPT builds.
 +** JIT-compiled code exits to the interpreter at its next loop iteration or

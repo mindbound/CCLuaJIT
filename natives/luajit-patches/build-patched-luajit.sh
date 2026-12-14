@@ -17,7 +17,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$1; OUT=$2; EXTRA=${3:-}
 REV=${LUAJIT_REV:-HEAD}
 TCFLAGS=${TARGET_CFLAGS:-}
-# INTERRUPT     patch 01 (+07): thread-safe luaJIT_interrupt(), interruptible pattern matching and sort
+# INTERRUPT     patch 01 (+07): thread-safe luaJIT_interrupt(), luaJIT_abort(), interruptible pattern matching,
+#               sort, the parser, the tostring and pairs fallbacks, string.format, string.char, math.min/max,
+#               table.concat, table.insert, unpack and __concat calls
 # LUA52COMPAT   table.pack/unpack, goto (kept usable as an identifier by patch 06), etc.
 # DISABLE_FFI   no ffi library (sandbox)
 # DISABLE_BCLOAD patch 03: every loader refuses bytecode (sandbox)

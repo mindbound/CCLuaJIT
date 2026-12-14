@@ -10,3 +10,24 @@
    if (ef) {
      TValue *errfunc, *top;
      lj_state_checkstack(L, LUA_MINSTACK * 2);  /* Might raise new error. */
+--- a/src/lj_load.c	2026-12-14 08:07:58.932771500 +0200
++++ b/src/lj_load.c	2026-12-14 08:07:59.102445300 +0200
+@@ -62,14 +62,18 @@
+ LUA_API int lua_loadx(lua_State *L, lua_Reader reader, void *data,
+ 		      const char *chunkname, const char *mode)
+ {
++  global_State *g = G(L);
++  uint8_t oldh = hook_save(g);
+   LexState ls;
+   int status;
+   ls.rfunc = reader;
+   ls.rdata = data;
+   ls.chunkarg = chunkname ? chunkname : "?";
+   ls.mode = mode;
+   lj_buf_init(L, &ls.sb);
+   status = lj_vm_cpcall(L, NULL, &ls, cpparser);
++  if (status) hook_restore(g, oldh);  /* CC: an error raised by a hook in the reader leaves the hook active; restore
++                                         the hook state as lua_cpcall and lua_pcall do (S6a, D39) */
+   lj_lex_cleanup(L, &ls);
+   lj_gc_check(L);
+   return status;
